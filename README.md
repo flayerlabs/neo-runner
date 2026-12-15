@@ -90,9 +90,11 @@ but this Mac's own CLI login is there (Neo counts that as one seat). It never pr
 leaves it alone. Removing a seat does not sign the account out with the provider.
 
 When Neo starts an agent, the runner picks the seat itself: the open seat with the fewest live agents, then the
-one picked longest ago, so three agents started together use three seats. Claude gets the seat's `token` as
+one used longest ago (by this runner or by Moongate, from `lastUsed` in the seat's `state.json`, which the runner
+writes back for its own seats only), so three agents started together use three seats. Claude gets the seat's `token` as
 `CLAUDE_CODE_OAUTH_TOKEN`, Codex gets `CODEX_HOME` set to the folder holding its `auth.json`, and agy gets `HOME`
-set to `<seat>/home`. Seats cooling or out of credits in their `state.json` are skipped. With no open seat the
+set to `<seat>/home`. Seats cooling (`until`, `resetsAt` or `coolingUntil` still ahead), out of credits (`out`) or
+switched off (`builds: false`) in their `state.json` are skipped, as Moongate skips them. With no open seat the
 agent uses this Mac's own CLI login. Neo never learns which seat an agent is on, and the token is never written to
 a log or a command line.
 
@@ -111,6 +113,20 @@ moved here from a local Studio OS daemon, both CLIs use the `base` URL in `~/.ne
 Nothing else changes: they still need the token Neo gives each lead or whip session (`STUDIO_LEAD_TOKEN`,
 `STUDIO_WHIP_TOKEN`), and Neo checks it on every call.
 
+## Agent status and product files
+
+When the runner starts a Claude Code agent, it makes sure the agent's folder has Neo's three status hooks
+(`UserPromptSubmit` working, `Stop` idle, `Notification` needs approval) in `.claude/settings.local.json`. They are
+merged into whatever is already there, never twice, and kept out of git through the repo's local `info/exclude`. A
+`settings.local.json` git tracks, or one that is not valid JSON, is left alone.
+
+Every 15 seconds the runner sends Neo the few small state files it shows for a product, only when one changed:
+`.studio/lead-queue.json` and `company-os/ROADMAP.md`, `DECISIONS.md`, `GOALS.md`, `CONTEXT.md` and `SPECS.md` (the
+newest copy across the mapped repo and the lead's worktree), and each role's `.studio/waiting-on-founder.json` and
+`.studio/review-ready.json`. It looks in mapped repos, their `<product>-<role>-wt` worktrees beside them, and
+`~/NeoWorkspaces/<product>/<role>`. Only those paths, regular files only (never a symlink), 256 KB at most. A signal
+file that is deleted is sent as cleared.
+
 ## Updates
 
 neo-runner never updates itself and never downloads code. A new version reaches your Mac only when you run:
@@ -122,7 +138,8 @@ brew services restart neo-runner
 
 ## Security and privacy
 
-**Network.** One outbound WebSocket over TLS to the Neo URL you paired with, plus one HTTPS request when you pair.
+**Network.** One outbound WebSocket over TLS to the Neo URL you paired with, one HTTPS request when you pair, and an
+HTTPS request to the same URL when a product file above changed (checked every 15 seconds).
 neo-runner opens no listening port, so nothing on the internet or your network can connect to it.
 
 **What Neo can ask it to do.** Start, prompt, read, attach to and stop agent sessions in tmux, and nothing else.
@@ -150,9 +167,13 @@ Anything else is refused.
   transcript from a folder that belongs to no Neo product is never read past its first line, and a Claude Code
   project folder that belongs to no Neo product is never opened.
 
+The product files listed under "Agent status and product files" are sent, with their contents, when they change.
+Nothing else from your repos is read for Neo.
+
 The terminal you open in Neo streams the agent's tmux session, which is what you asked to see.
 
-**What stays on your Mac.** Your CLI logins and API keys, your code, your prompts and transcripts. The runner token
+**What stays on your Mac.** Your CLI logins and API keys, your code (apart from those product files), your prompts
+and transcripts. The runner token
 is stored in `~/.neo-runner/token` (mode 600) and only ever sent to the Neo URL you paired with.
 
 **Unlinking.** Remove the machine in Neo and neo-runner stops the next time it connects. To remove it from the Mac:

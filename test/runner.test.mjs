@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -28,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.3.1");
+  assert.equal(runner.VERSION, "0.4.0");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.3.1");
+    assert.equal(r.out.trim(), "neo-runner 0.4.0");
   }
 });
 
@@ -62,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.3\.1/);
+  assert.match(r.out, /neo-runner 0\.4\.0/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -216,16 +217,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.3.1 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.0 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.3\.1"/);
-  assert.match(text, /version "0\.3\.1"/);
+  assert.match(text, /tag: "v0\.4\.0"/);
+  assert.match(text, /version "0\.4\.0"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.3\.1", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.0", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -516,7 +517,7 @@ test("README documents the seat commands and keeps updates manual", () => {
 
 // ------------------------------------------------------------------ seat rotation (0.3.0)
 
-const freshPicks = () => ({ seq: 0, lastPicked: new Map(), bySession: new Map() });
+const freshPicks = () => ({ seq: 0, lastPicked: new Map(), pickedAt: new Map(), bySession: new Map() });
 const tokenFor = (n) => "sk-ant-oat01-" + n.repeat(40);
 
 test("pickLocalSeat(claude) reads <seat>/token and spreads sessions across open seats, skipping closed ones", () => {
@@ -787,4 +788,300 @@ test("studio-team and studio-whip use config.base when STUDIO_DAEMON_URL is unse
   } finally {
     server.close();
   }
+});
+
+// ------------------------------------------------------------------ 0.4.0: product file sync
+
+/** Write a file and set its mtime (seconds ago), so "newest wins" is decided by the clock we choose. */
+function writeAged(file, text, secondsAgo) {
+  write(file, text);
+  const t = new Date(Date.now() - secondsAgo * 1000);
+  fs.utimesSync(file, t, t);
+}
+
+/** A mapped repo with legacy sibling worktrees, and a managed ~/NeoWorkspaces tree, under one tmp folder. */
+function syncFixture() {
+  const top = tmp("sync");
+  const dev = path.join(top, "Dev");
+  const repo = path.join(dev, "acme");
+  const root = path.join(top, "NeoWorkspaces");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(path.join(dev, "acme-lead-wt"), { recursive: true });
+  fs.mkdirSync(path.join(dev, "acme-qa-wt"), { recursive: true });
+  fs.mkdirSync(path.join(dev, "other-lead-wt"), { recursive: true }); // another product's worktree: never read
+  fs.mkdirSync(path.join(root, "acme", "ned"), { recursive: true });
+  fs.mkdirSync(path.join(root, "solo", "lead"), { recursive: true }); // unmapped, managed only
+  return { top, dev, repo, root, config: { base: "https://neo.example", workspaceMap: { acme: repo } } };
+}
+
+test("productDirs finds mapped repos, <slug>-<role>-wt siblings and ~/NeoWorkspaces/<slug>/<role>", () => {
+  const f = syncFixture();
+  const ps = runner.productDirs(f.config, f.root);
+  assert.deepEqual(ps.map((p) => p.slug), ["acme", "solo"]);
+  const acme = ps.find((p) => p.slug === "acme");
+  assert.equal(acme.repoDir, f.repo);
+  assert.deepEqual(acme.roles.map((r) => r.role).sort(), ["lead", "ned", "qa"]);
+  assert.equal(acme.roles.find((r) => r.role === "qa").dir, path.join(f.dev, "acme-qa-wt"));
+  const solo = ps.find((p) => p.slug === "solo");
+  assert.equal(solo.repoDir, null);
+  assert.deepEqual(solo.roles.map((r) => r.role), ["lead"]);
+});
+
+test("collectSyncFiles: company files take the newest of repo and lead, signals are role-scoped, big files skipped", () => {
+  const f = syncFixture();
+  const lead = path.join(f.dev, "acme-lead-wt");
+  const qa = path.join(f.dev, "acme-qa-wt");
+  writeAged(path.join(f.repo, "company-os", "ROADMAP.md"), "old roadmap", 600);
+  writeAged(path.join(lead, "company-os", "ROADMAP.md"), "new roadmap", 10);
+  writeAged(path.join(f.repo, ".studio", "lead-queue.json"), '{"from":"repo"}', 5);
+  writeAged(path.join(lead, ".studio", "lead-queue.json"), '{"from":"lead"}', 900);
+  // A company file in a non-lead worktree never counts.
+  writeAged(path.join(qa, "company-os", "GOALS.md"), "qa goals", 1);
+  writeAged(path.join(qa, ".studio", "review-ready.json"), '{"pr":1}', 1);
+  writeAged(path.join(lead, ".studio", "waiting-on-founder.json"), '{"q":"?"}', 1);
+  writeAged(path.join(f.repo, ".studio", "waiting-on-founder.json"), '{"main":true}', 1);
+  write(path.join(f.root, "acme", "ned", "company-os", "SPECS.md"), "x".repeat(runner.SYNC_MAX_BYTES + 1));
+  write(path.join(f.repo, "company-os", "DECISIONS.md"), "y".repeat(runner.SYNC_MAX_BYTES + 1));
+  fs.mkdirSync(path.join(f.repo, "company-os"), { recursive: true });
+  write(path.join(f.top, "secret.txt"), "SECRET");
+  fs.symlinkSync(path.join(f.top, "secret.txt"), path.join(f.repo, "company-os", "CONTEXT.md"));
+
+  const sent = new Map();
+  const files = runner.collectSyncFiles({ config: f.config, root: f.root, sent });
+  const by = Object.fromEntries(files.map((x) => [x.key, x]));
+  assert.deepEqual(Object.keys(by).sort(), [
+    "acme::.studio/lead-queue.json",
+    "acme::.studio/waiting-on-founder.json",
+    "acme::company-os/ROADMAP.md",
+    "acme:lead:.studio/waiting-on-founder.json",
+    "acme:qa:.studio/review-ready.json",
+  ]);
+  assert.equal(by["acme::company-os/ROADMAP.md"].content, "new roadmap");
+  assert.equal(by["acme::company-os/ROADMAP.md"].role, null);
+  assert.equal(by["acme::.studio/lead-queue.json"].content, '{"from":"repo"}');
+  assert.equal(by["acme:qa:.studio/review-ready.json"].role, "qa");
+  assert.equal(by["acme:lead:.studio/waiting-on-founder.json"].role, "lead");
+  assert.equal(by["acme::.studio/waiting-on-founder.json"].role, null);
+  for (const x of files) {
+    assert.equal(x.sha256, crypto.createHash("sha256").update(x.content).digest("hex"));
+    assert.ok(!x.content.includes("SECRET"));
+  }
+
+  // Sent once, the same content is not sent again.
+  for (const x of files) sent.set(x.key, x.sha256);
+  assert.deepEqual(runner.collectSyncFiles({ config: f.config, root: f.root, sent }), []);
+  // A change goes; only that one.
+  writeAged(path.join(lead, "company-os", "ROADMAP.md"), "newer roadmap", 0);
+  const changed = runner.collectSyncFiles({ config: f.config, root: f.root, sent });
+  assert.deepEqual(changed.map((x) => [x.key, x.content]), [["acme::company-os/ROADMAP.md", "newer roadmap"]]);
+  sent.set(changed[0].key, changed[0].sha256);
+
+  // A deleted signal goes as content: null, a deleted company file does not, a vanished worktree clears its signals.
+  fs.rmSync(path.join(lead, ".studio", "waiting-on-founder.json"));
+  fs.rmSync(path.join(f.repo, "company-os", "ROADMAP.md"));
+  fs.rmSync(path.join(lead, "company-os", "ROADMAP.md"));
+  fs.rmSync(qa, { recursive: true });
+  const gone = runner.collectSyncFiles({ config: f.config, root: f.root, sent });
+  assert.deepEqual(gone.map((x) => [x.key, x.role, x.content, x.sha256]).sort(), [
+    ["acme:lead:.studio/waiting-on-founder.json", "lead", null, runner.MISSING],
+    ["acme:qa:.studio/review-ready.json", "qa", null, runner.MISSING],
+  ]);
+  for (const x of gone) sent.set(x.key, x.sha256);
+  assert.deepEqual(runner.collectSyncFiles({ config: f.config, root: f.root, sent }), []);
+  // It comes back: sent again.
+  writeAged(path.join(lead, ".studio", "waiting-on-founder.json"), '{"q":"again"}', 0);
+  assert.deepEqual(runner.collectSyncFiles({ config: f.config, root: f.root, sent }).map((x) => x.key), ["acme:lead:.studio/waiting-on-founder.json"]);
+});
+
+test("syncProductFiles posts only changes with the runner token, and retries after a 404 or a network error", async () => {
+  const f = syncFixture();
+  writeAged(path.join(f.repo, "company-os", "GOALS.md"), "goals", 1);
+  writeAged(path.join(f.dev, "acme-qa-wt", ".studio", "review-ready.json"), "{}", 1);
+  const sent = new Map();
+  const logs = [];
+  const logState = { last: null };
+  const calls = [];
+  let answer = { ok: false, status: 404 };
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, init });
+    if (answer === "throw") throw new TypeError("fetch failed");
+    return answer;
+  };
+  const opts = { config: f.config, root: f.root, sent, token: "rt_TOKEN", fetch: fakeFetch, log: (m) => logs.push(m), logState };
+
+  // 404 twice: nothing marked sent, one log line only.
+  assert.equal((await runner.syncProductFiles(opts)).ok, false);
+  assert.equal((await runner.syncProductFiles(opts)).ok, false);
+  assert.equal(sent.size, 0);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /404/);
+  assert.equal(calls[0].url, "https://neo.example/api/runners/me/sync-files");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(calls[0].init.headers.authorization, "Bearer rt_TOKEN");
+  const body = JSON.parse(calls[0].init.body);
+  assert.deepEqual(body.files.map((x) => [x.slug, x.role, x.path]).sort(), [["acme", null, "company-os/GOALS.md"], ["acme", "qa", ".studio/review-ready.json"]]);
+  assert.ok(body.files.every((x) => !("key" in x)));
+
+  // A network error: still nothing marked, one more log line.
+  answer = "throw";
+  assert.equal((await runner.syncProductFiles(opts)).reason, "network");
+  assert.equal(sent.size, 0);
+  assert.equal(logs.length, 2);
+
+  // 200: marked sent, and the next cycle has nothing to post.
+  answer = { ok: true, status: 200 };
+  assert.deepEqual(await runner.syncProductFiles(opts), { ok: true, sent: 2, status: 200 });
+  assert.equal(sent.size, 2);
+  const n = calls.length;
+  assert.deepEqual(await runner.syncProductFiles(opts), { ok: true, sent: 0 });
+  assert.equal(calls.length, n);
+
+  // Unpaired: no call at all.
+  assert.equal((await runner.syncProductFiles({ ...opts, config: { workspaceMap: f.config.workspaceMap }, sent: new Map() })).reason, "not paired");
+  assert.equal(calls.length, n);
+});
+
+test("run() starts the file sync, and the heartbeat never waits on it", () => {
+  const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
+  assert.match(src, /connect\(\);\n  startFileSync\(\);\n\}/);
+  assert.equal(runner.SYNC_INTERVAL_MS, 15000);
+  const body = src.slice(src.indexOf("function startFileSync"), src.indexOf("function arg(argv"));
+  assert.match(body, /if \(syncRunning\) return;/);
+});
+
+// ------------------------------------------------------------------ 0.4.0: Claude Code status hooks
+
+// git with no global config, so this Mac's own global ignore file cannot decide what the tests see.
+const NO_GLOBAL_GIT = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", XDG_CONFIG_HOME: tmp("xdg") };
+const bareGit = (cwd, args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: NO_GLOBAL_GIT });
+
+function gitRepo(name) {
+  const dir = tmp(name);
+  execFileSync("git", ["init", "-q", dir], { env: NO_GLOBAL_GIT });
+  return dir;
+}
+
+const hookCount = (settings) => Object.values(settings.hooks).flat().filter((e) => JSON.stringify(e).includes(runner.HOOK_ENDPOINT)).length;
+
+test("ensureClaudeHook writes Neo's three hooks into settings.local.json and keeps it out of git", () => {
+  const wt = gitRepo("hook-new");
+  const r = runner.ensureClaudeHook(wt, { git: bareGit });
+  assert.equal(r.status, "installed");
+  const settings = JSON.parse(fs.readFileSync(path.join(wt, ".claude", "settings.local.json"), "utf8"));
+  assert.deepEqual(Object.keys(settings.hooks).sort(), ["Notification", "Stop", "UserPromptSubmit"]);
+  const cmd = (e) => settings.hooks[e][0].hooks[0].command;
+  assert.match(cmd("UserPromptSubmit"), /\\"event\\":\\"working\\"/);
+  assert.match(cmd("Stop"), /\\"event\\":\\"idle\\"/);
+  assert.match(cmd("Notification"), /\\"event\\":\\"needs_approval\\"/);
+  assert.match(cmd("Stop"), /"\$STUDIO_DAEMON_URL\/api\/hooks\/agent-event"/);
+  assert.match(cmd("Stop"), /\$STUDIO_SESSION_ID/);
+  assert.deepEqual(settings, { hooks: runner.neoClaudeHooks() });
+  assert.match(fs.readFileSync(path.join(wt, ".git", "info", "exclude"), "utf8"), /^\/\.claude\/settings\.local\.json$/m);
+  assert.equal(bareGit(wt, ["status", "--porcelain"]), "");
+  // A second call changes nothing.
+  const before = fs.readFileSync(path.join(wt, ".claude", "settings.local.json"), "utf8");
+  assert.equal(runner.ensureClaudeHook(wt, { git: bareGit }).status, "present");
+  assert.equal(fs.readFileSync(path.join(wt, ".claude", "settings.local.json"), "utf8"), before);
+  assert.equal(fs.readFileSync(path.join(wt, ".git", "info", "exclude"), "utf8").match(/settings\.local\.json/g).length, 1);
+});
+
+test("ensureClaudeHook merges into the owner's settings without clobbering or duplicating", () => {
+  const wt = gitRepo("hook-merge");
+  const mine = { model: "opus", permissions: { allow: ["Bash(ls)"] }, hooks: { Stop: [{ matcher: "", hooks: [{ type: "command", command: "say done" }] }], PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "true" }] }] } };
+  write(path.join(wt, ".claude", "settings.local.json"), JSON.stringify(mine));
+  assert.equal(runner.ensureClaudeHook(wt).status, "installed");
+  assert.equal(runner.ensureClaudeHook(wt).status, "present");
+  const s = JSON.parse(fs.readFileSync(path.join(wt, ".claude", "settings.local.json"), "utf8"));
+  assert.equal(s.model, "opus");
+  assert.deepEqual(s.permissions, mine.permissions);
+  assert.deepEqual(s.hooks.PreToolUse, mine.hooks.PreToolUse);
+  assert.equal(s.hooks.Stop.length, 2);
+  assert.equal(s.hooks.Stop[0].hooks[0].command, "say done");
+  assert.equal(hookCount(s), 3);
+});
+
+test("ensureClaudeHook leaves alone a committed settings.json that wires them, a tracked or broken local file", () => {
+  const shared = gitRepo("hook-shared");
+  write(path.join(shared, ".claude", "settings.json"), JSON.stringify({ hooks: { Stop: [{ matcher: "", hooks: [{ type: "command", command: "curl $STUDIO_DAEMON_URL/api/hooks/agent-event" }] }] } }));
+  assert.equal(runner.ensureClaudeHook(shared).status, "present");
+  assert.ok(!fs.existsSync(path.join(shared, ".claude", "settings.local.json")));
+
+  const tracked = gitRepo("hook-tracked");
+  write(path.join(tracked, ".claude", "settings.local.json"), "{}\n");
+  execFileSync("git", ["-C", tracked, "add", "-f", ".claude/settings.local.json"]);
+  assert.equal(runner.ensureClaudeHook(tracked).status, "skipped");
+  assert.equal(fs.readFileSync(path.join(tracked, ".claude", "settings.local.json"), "utf8"), "{}\n");
+
+  const broken = gitRepo("hook-broken");
+  write(path.join(broken, ".claude", "settings.local.json"), "{ not json");
+  assert.equal(runner.ensureClaudeHook(broken).status, "skipped");
+  assert.equal(fs.readFileSync(path.join(broken, ".claude", "settings.local.json"), "utf8"), "{ not json");
+
+  assert.equal(runner.ensureClaudeHook(path.join(broken, "nope")).status, "skipped");
+  // A plain folder (a mapped non-git product) still gets the hooks.
+  const plain = tmp("hook-plain");
+  assert.equal(runner.ensureClaudeHook(plain).status, "installed");
+});
+
+test("setupSession installs the hook for Claude sessions only, and it can never fail a spawn", () => {
+  const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
+  const body = src.slice(src.indexOf("async function setupSession"), src.indexOf("function settle("));
+  assert.match(body, /if \(cli\.name === "claude"\) ensureClaudeHook\(cwd\);/);
+  const fn = src.slice(src.indexOf("export function ensureClaudeHook"), src.indexOf("// ---", src.indexOf("export function ensureClaudeHook")));
+  assert.match(fn, /catch \(err\) \{\n    return \{ status: "skipped"/);
+});
+
+// ------------------------------------------------------------------ 0.4.0: seat state.json, Moongate's semantics
+
+test("seat state.json: out of credits as Moongate writes it, switched off, and coolingUntil all close a seat", () => {
+  const home = tmp("seat-state");
+  const own = path.join(home, ".neo-runner", "seats", "claude");
+  const now = Date.now();
+  for (const n of ["ok", "outobj", "off", "cooling", "coolstr", "past"]) write(path.join(own, n, "token"), tokenFor(n[0]));
+  write(path.join(own, "outobj", "state.json"), JSON.stringify({ until: null, out: { why: "Your credit balance is too low", at: 1 }, lastUsed: 0 }));
+  write(path.join(own, "off", "state.json"), JSON.stringify({ until: null, out: null, builds: false }));
+  write(path.join(own, "cooling", "state.json"), JSON.stringify({ coolingUntil: now + 3600000 }));
+  write(path.join(own, "coolstr", "state.json"), JSON.stringify({ coolingUntil: new Date(now + 3600000).toISOString() }));
+  write(path.join(own, "past", "state.json"), JSON.stringify({ until: now - 1000, coolingUntil: now - 1000, out: null }));
+  const state = freshPicks();
+  const picked = new Set([1, 2, 3, 4].map(() => runner.pickLocalSeat("claude", { home, state, now }).label));
+  assert.deepEqual([...picked].sort(), ["ok", "past"]);
+  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 5 });
+  const list = runner.listSeats({ home, now, env: { PATH: "" } }).find((g) => g.cli === "claude").seats;
+  assert.equal(list.find((s) => s.label === "off").status, "switched off");
+  assert.equal(list.find((s) => s.label === "outobj").status, "out of credits");
+  assert.match(list.find((s) => s.label === "cooling").status, /^cooling until /);
+});
+
+test("pickLocalSeat rotates by the lastUsed in state.json and writes it back to ~/.neo-runner/seats only", () => {
+  const home = tmp("seat-lastused");
+  const own = path.join(home, ".neo-runner", "seats", "claude");
+  const mg = path.join(home, ".moongate", "accounts", "claude");
+  const now = Date.now();
+  write(path.join(own, "a", "token"), tokenFor("a"));
+  write(path.join(own, "a", "state.json"), JSON.stringify({ until: null, out: null, lastUsed: now - 1000, usage: { week: { used: 0.5 } } }));
+  write(path.join(own, "b", "token"), tokenFor("b"));
+  write(path.join(own, "b", "state.json"), JSON.stringify({ lastUsedAt: new Date(now - 5000).toISOString() }));
+  write(path.join(mg, "m", "token"), tokenFor("m"));
+  const mgState = JSON.stringify({ until: null, out: null, lastUsed: now - 3000 });
+  write(path.join(mg, "m", "state.json"), mgState);
+
+  // A fresh process (no picks in memory) starts with the seat used longest ago: b, then m, then a.
+  const state = freshPicks();
+  const order = [1, 2, 3].map((i) => runner.pickLocalSeat("claude", { home, state, now: now + i }).label);
+  assert.deepEqual(order, ["b", "m", "a"]);
+  // Written back to the runner's own seats, other keys kept; Moongate's file is never touched.
+  const a = JSON.parse(fs.readFileSync(path.join(own, "a", "state.json"), "utf8"));
+  assert.equal(a.lastUsed, now + 3);
+  assert.deepEqual(a.usage, { week: { used: 0.5 } });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(own, "b", "state.json"), "utf8")).lastUsed, now + 1);
+  assert.equal(fs.readFileSync(path.join(mg, "m", "state.json"), "utf8"), mgState);
+  assert.equal((fs.statSync(path.join(own, "a", "state.json")).mode & 0o777).toString(8), "600");
+  // A restart keeps the rotation: a new process reads lastUsed and goes on with m, which it never wrote.
+  assert.equal(runner.pickLocalSeat("claude", { home, state: freshPicks(), now: now + 10 }).label, "m");
+  // A state.json it cannot read is never overwritten.
+  write(path.join(own, "c", "token"), tokenFor("c"));
+  write(path.join(own, "c", "state.json"), "{ broken");
+  runner.markSeatUsed(path.join(own, "c"), now);
+  assert.equal(fs.readFileSync(path.join(own, "c", "state.json"), "utf8"), "{ broken");
 });
