@@ -49,6 +49,9 @@ brew services start neo-runner
 | `neo-runner map <product-slug> <folder>` | Agents for that product work in a folder you already have. |
 | `neo-runner unmap <product-slug>` | Go back to `~/NeoWorkspaces/<product-slug>`. |
 | `neo-runner status` | Version, paired URL, runner ID, mapped folders, whether the token is there and the process is running. |
+| `neo-runner seat list` | Every seat on this Mac, per provider: label, open or cooling, and which folder it is in. |
+| `neo-runner seat add <claude\|codex\|gemini> [label]` | Sign a new seat in through your browser. The label defaults to `seat-1`, `seat-2`... |
+| `neo-runner seat remove <claude\|codex\|gemini> <label>` | Delete a seat from `~/.neo-runner/seats`. |
 | `neo-runner --version` | Print the version. |
 | `neo-runner --help` | Print the commands. |
 
@@ -57,6 +60,37 @@ gets its own git worktree of it on a branch named `agent/<role>`, so two agents 
 folder that is not a git repository is used as it is. The product slug is the product's name in its Neo link.
 
 `status` never prints the token. It only says whether it is present.
+
+## Seats
+
+A seat is one subscription login on this Mac that neo-runner counts for Neo: a Claude, Codex or Gemini account.
+Add as many as you have:
+
+```sh
+neo-runner seat add claude            # label seat-1, or the next free seat-N
+neo-runner seat add codex work        # your own label
+neo-runner seat add gemini            # agy works too
+neo-runner seat list
+neo-runner seat remove codex work
+```
+
+`seat add` makes `~/.neo-runner/seats/<claude|codex|agy>/<label>` (mode 700) and runs the provider's own sign-in in
+your terminal, so the browser opens on this Mac:
+
+- Claude: `claude setup-token`. The long-lived token it prints is saved to `<seat>/token` (mode 600). The terminal
+  recording used to catch it is deleted straight away.
+- Codex: `codex login` with `CODEX_HOME` set to the seat, which writes `<seat>/auth.json`.
+- Gemini: `agy login` with `HOME` set to `<seat>/home`, checked afterwards with `agy login --status`.
+
+If the sign-in is cancelled or fails, the seat folder is removed and nothing is counted.
+
+`seat list` also shows the seats Moongate keeps in `~/.moongate/accounts`, and says when a provider has no seats
+but this Mac's own CLI login is there (Neo counts that as one seat). It never prints a token or a file's contents.
+`seat remove` only deletes inside `~/.neo-runner/seats`. For a seat in `~/.moongate/accounts` it prints the path and
+leaves it alone. Removing a seat does not sign the account out with the provider.
+
+Nothing about seats is sent to Neo except two numbers per provider in the heartbeat: how many seats are usable and
+how many are open now. A new seat is in that count within 30 seconds. No token, email or label leaves this Mac.
 
 ## Updates
 

@@ -1,8 +1,8 @@
 class NeoRunner < Formula
   desc "Connect your Mac to Neo so your AI crew runs locally on your own hardware"
   homepage "https://github.com/flayerlabs/neo-runner"
-  url "https://github.com/flayerlabs/neo-runner.git", using: :git, tag: "v0.2.0"
-  version "0.2.0"
+  url "https://github.com/flayerlabs/neo-runner.git", using: :git, tag: "v0.3.0"
+  version "0.3.0"
   license "MIT"
 
   depends_on :macos
@@ -28,6 +28,10 @@ class NeoRunner < Formula
       Check it with:
         neo-runner status
 
+      Add more subscription seats (each signs in through your browser, and stays on this Mac):
+        neo-runner seat add claude
+        neo-runner seat list
+
       neo-runner never updates itself. To get a new version:
         brew upgrade neo-runner && brew services restart neo-runner
 
@@ -48,6 +52,6 @@ class NeoRunner < Formula
   end
 
   test do
-    assert_match "0.2.0", shell_output("#{bin}/neo-runner --version")
+    assert_match "0.3.0", shell_output("#{bin}/neo-runner --version")
   end
 end

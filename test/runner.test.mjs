@@ -27,19 +27,19 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.2.0");
+  assert.equal(runner.VERSION, "0.3.0");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.2.0");
+    assert.equal(r.out.trim(), "neo-runner 0.3.0");
   }
 });
 
 test("--help lists every command and says updates are manual", () => {
   const r = cli(["--help"]);
   assert.equal(r.code, 0);
-  for (const c of ["pair --base", "run", "map", "unmap", "status", "--version", "--help", "brew upgrade neo-runner"]) assert.match(r.out, new RegExp(c.replace(/[-]/g, "\\-")));
+  for (const c of ["pair --base", "run", "map", "unmap", "status", "seat list", "seat add <provider> [label]", "seat remove <provider> <label>", "claude, codex or gemini", "--version", "--help", "brew upgrade neo-runner"]) assert.ok(r.out.includes(c), "help is missing " + c);
 });
 
 test("an unknown command exits 2 with the help", () => {
@@ -61,7 +61,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.2\.0/);
+  assert.match(r.out, /neo-runner 0\.3\.0/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -215,16 +215,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.2.0 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.3.0 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.2\.0"/);
-  assert.match(text, /version "0\.2\.0"/);
+  assert.match(text, /tag: "v0\.3\.0"/);
+  assert.match(text, /version "0\.3\.0"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.2\.0", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.3\.0", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -232,4 +232,283 @@ test("README and docs have no em or en dashes", () => {
     const text = fs.readFileSync(path.join(ROOT, f), "utf8");
     assert.ok(!/[–—]/.test(text), f + " contains an em or en dash");
   }
+});
+
+// ------------------------------------------------------------------ seats (0.3.0)
+
+const FAKE_TOKEN = "sk-ant-oat01-" + "A1b2C3d4_-".repeat(9) + "xyzXY";
+const mode = (p) => fs.statSync(p).mode & 0o777;
+
+/** Every byte under a folder, to prove a secret is in exactly the files it should be. */
+function filesUnder(dir) {
+  const out = [];
+  for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, d.name);
+    if (d.isDirectory()) out.push(...filesUnder(p));
+    else if (d.isFile()) out.push(p);
+  }
+  return out;
+}
+
+test("probeSeatCapacity counts a Claude token or CLAUDE_CONFIG_DIR login, and Codex auth.json in all three places", () => {
+  const home = tmp("probe3");
+  const root = path.join(home, ".neo-runner", "seats");
+  write(path.join(root, "claude", "tok", "token"), FAKE_TOKEN + "\n");
+  write(path.join(root, "claude", "cfg", ".credentials.json"), "{}");
+  write(path.join(root, "claude", "cfg2", ".claude.json"), "{}");
+  write(path.join(root, "claude", "bare", "notes.txt"), "x");
+  write(path.join(root, "codex", "direct", "auth.json"), "{}");
+  write(path.join(root, "codex", "home", "home", "auth.json"), "{}");
+  write(path.join(root, "codex", "dotcodex", "home", ".codex", "auth.json"), "{}");
+  write(path.join(root, "codex", "empty", "auth.json"), "");
+  const caps = runner.probeSeatCapacity({ home, roots: [root], env: { PATH: "" } });
+  assert.deepEqual(caps.claude, { open: 3, usable: 3 });
+  assert.deepEqual(caps.codex, { open: 3, usable: 3 });
+  assert.ok(!JSON.stringify(caps).includes("sk-ant"));
+});
+
+test("seat list groups by provider with label, status and source, and never prints a secret", () => {
+  const home = tmp("seatlist");
+  const own = path.join(home, ".neo-runner", "seats");
+  const old = path.join(home, ".moongate", "accounts");
+  write(path.join(own, "claude", "seat-1", "token"), FAKE_TOKEN + "\n");
+  write(path.join(own, "claude", "seat-2", "token"), FAKE_TOKEN + "\n");
+  write(path.join(own, "claude", "seat-2", "state.json"), JSON.stringify({ resetsAt: new Date(Date.now() + 3600000).toISOString() }));
+  write(path.join(old, "claude", "someone@example.com", "token"), FAKE_TOKEN + "\n");
+  write(path.join(old, "claude", "default", "token"), FAKE_TOKEN + "\n");
+  write(path.join(own, "codex", "work", "auth.json"), '{"tokens":{"access_token":"CODEX_SECRET_VALUE"}}');
+  write(path.join(own, "codex", "work", "state.json"), JSON.stringify({ out: true }));
+  const r = cli(["seat", "list"], home);
+  assert.equal(r.code, 0, r.err);
+  const out = r.out;
+  assert.ok(out.indexOf("claude") < out.indexOf("codex") && out.indexOf("codex") < out.indexOf("gemini"));
+  assert.match(out, /seat-1\s+open\s+~\/\.neo-runner\/seats/);
+  assert.match(out, /seat-2\s+cooling until .+~\/\.neo-runner\/seats/);
+  assert.match(out, /someone@example\.com\s+open\s+~\/\.moongate\/accounts/);
+  assert.match(out, /work\s+out of credits\s+~\/\.neo-runner\/seats/);
+  assert.ok(!/\bdefault\b/.test(out), "Moongate's default folder is not a seat");
+  assert.match(out, /gemini\n\s+no seats, and no gemini login on this Mac/);
+  for (const leak of ["sk-ant", "A1b2C3d4", "CODEX_SECRET_VALUE", "access_token"]) {
+    assert.ok(!out.includes(leak) && !r.err.includes(leak), "seat list printed " + leak);
+  }
+});
+
+test("seat list notes this Mac's own CLI login when a provider has no seats", () => {
+  const home = tmp("hostlogin");
+  const bin = path.join(home, "bin");
+  write(path.join(bin, "codex"), "#!/bin/sh\n");
+  fs.chmodSync(path.join(bin, "codex"), 0o755);
+  write(path.join(home, ".codex", "auth.json"), "{}");
+  const groups = runner.listSeats({ home, env: { PATH: bin } });
+  assert.equal(groups.find((g) => g.cli === "codex").hostLogin, true);
+  assert.equal(groups.find((g) => g.cli === "claude").hostLogin, false);
+  assert.match(runner.seatListText({ home, env: { PATH: bin } }), /codex\n\s+no seats; this Mac's own codex login is detected/);
+});
+
+test("seat labels: aliases, auto-picked seat-N across both roots, and traversal refused", () => {
+  assert.equal(runner.seatProvider("agy").cli, "gemini");
+  assert.equal(runner.seatProvider("Claude").cli, "claude");
+  assert.throws(() => runner.seatProvider("openai"), runner.Refused);
+  assert.throws(() => runner.seatProvider("__proto__"), runner.Refused);
+  for (const bad of ["..", ".", "../x", "a/b", "a\\b", "/etc", ".hidden", "default", "", " ", "x".repeat(81), "a b"]) {
+    assert.throws(() => runner.seatLabel(bad), runner.Refused, "label " + JSON.stringify(bad));
+  }
+  assert.equal(runner.seatLabel(" Work-1 "), "work-1");
+  assert.equal(runner.seatLabel("me@example.com"), "me@example.com");
+  const home = tmp("labels");
+  assert.equal(runner.nextSeatLabel("codex", home), "seat-1");
+  fs.mkdirSync(path.join(home, ".moongate", "accounts", "codex", "seat-1"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".neo-runner", "seats", "codex", "seat-2"), { recursive: true });
+  assert.equal(runner.nextSeatLabel("codex", home), "seat-3");
+  assert.equal(runner.nextSeatLabel("gemini", home), "seat-1");
+});
+
+test("seat add codex runs codex login with CODEX_HOME=<seat> in a 0700 folder, then counts it", async () => {
+  const home = tmp("addcodex");
+  fs.mkdirSync(path.join(home, ".moongate", "accounts", "codex", "seat-1"), { recursive: true });
+  const calls = [];
+  const run = async (bin, args, env) => {
+    calls.push({ bin, args, env });
+    write(path.join(env.CODEX_HOME, "auth.json"), '{"tokens":{}}');
+    return 0;
+  };
+  const r = await runner.addSeat("codex", undefined, { home, run, find: (n) => "/fake/bin/" + n });
+  const dir = path.join(home, ".neo-runner", "seats", "codex", "seat-2");
+  assert.deepEqual(r, { cli: "codex", label: "seat-2", dir });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].bin, "/fake/bin/codex");
+  assert.equal(calls[0].args[0], "login");
+  assert.ok(!calls[0].args.includes("--device-auth"), "browser sign-in, not device code");
+  assert.equal(calls[0].env.CODEX_HOME, dir);
+  assert.equal(mode(dir), 0o700);
+  assert.equal(mode(path.join(home, ".neo-runner", "seats")), 0o700);
+  const caps = runner.probeSeatCapacity({ home, env: { PATH: "" } });
+  assert.deepEqual(caps.codex, { open: 1, usable: 1 });
+});
+
+test("seat add cleans up when the sign-in is cancelled or the CLI is missing", async () => {
+  const home = tmp("addfail");
+  const base = path.join(home, ".neo-runner", "seats", "codex");
+  await assert.rejects(runner.addSeat("codex", "work", { home, run: async () => 130, find: () => "/fake/codex" }), /did not finish/);
+  assert.deepEqual(fs.readdirSync(base), []);
+  await assert.rejects(runner.addSeat("codex", "work", { home, run: async () => 0, find: () => null }), /not installed/);
+  assert.deepEqual(fs.readdirSync(base), []);
+  // A thrown spawn error (ENOENT) cleans up too.
+  await assert.rejects(runner.addSeat("gemini", "g", { home, run: async () => { throw new Error("spawn ENOENT"); }, find: () => "/fake/agy" }), /ENOENT/);
+  assert.deepEqual(fs.readdirSync(path.join(home, ".neo-runner", "seats", "agy")), []);
+});
+
+test("seat add refuses traversal and an existing label in either root, and touches nothing", async () => {
+  const home = tmp("addbad");
+  const run = async () => {
+    throw new Error("must not run a login");
+  };
+  for (const bad of ["../escape", "..", "a/b", "/tmp/x", "default"]) {
+    await assert.rejects(runner.addSeat("claude", bad, { home, run, find: () => "/fake" }), runner.Refused);
+  }
+  assert.ok(!fs.existsSync(path.join(home, ".neo-runner", "seats", "escape")));
+  assert.ok(!fs.existsSync(path.join(home, ".neo-runner", "escape")));
+  fs.mkdirSync(path.join(home, ".moongate", "accounts", "claude", "taken"), { recursive: true });
+  await assert.rejects(runner.addSeat("claude", "taken", { home, run, find: () => "/fake" }), /already exists in ~\/\.moongate\/accounts/);
+  assert.ok(!fs.existsSync(path.join(home, ".neo-runner", "seats", "claude", "taken")));
+});
+
+test("seat add claude saves the setup-token token to <seat>/token (0600) and deletes the recording", async () => {
+  const home = tmp("addclaude");
+  let seen;
+  const run = async (bin, args) => {
+    seen = { bin, args };
+    // What script(1) records: colours, carriage returns, and the token wrapped at the terminal's edge.
+    const rec = args[1];
+    write(rec, "\u001b[?25l\u001b[1mYour OAuth token:\u001b[22m\r\n\r\n" + FAKE_TOKEN.slice(0, 60) + "\r\n" + FAKE_TOKEN.slice(60) + "\r\n\r\nStore this token securely.\r\n");
+    return 0;
+  };
+  const r = await runner.addSeat("claude", "Main", { home, run, find: (n) => "/fake/bin/" + n });
+  assert.equal(r.label, "main");
+  assert.equal(seen.bin, "/usr/bin/script");
+  assert.deepEqual(seen.args.slice(2), ["/fake/bin/claude", "setup-token"]);
+  const tokenFile = path.join(r.dir, "token");
+  assert.equal(fs.readFileSync(tokenFile, "utf8"), FAKE_TOKEN + "\n");
+  assert.equal(mode(tokenFile), 0o600);
+  assert.deepEqual(fs.readdirSync(r.dir), ["token"], "the recording must be gone");
+  const holders = filesUnder(path.join(home, ".neo-runner")).filter((f) => fs.readFileSync(f, "utf8").includes(FAKE_TOKEN.slice(0, 30)));
+  assert.deepEqual(holders, [tokenFile]);
+  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).claude, { open: 1, usable: 1 });
+});
+
+test("seat add claude with no token printed adds nothing", async () => {
+  const home = tmp("addclaude2");
+  const run = async (bin, args) => {
+    write(args[1], "Login cancelled.\r\n");
+    return 1;
+  };
+  await assert.rejects(runner.addSeat("claude", undefined, { home, run, find: () => "/fake/claude" }), /did not finish/);
+  assert.deepEqual(fs.readdirSync(path.join(home, ".neo-runner", "seats", "claude")), []);
+});
+
+test("seat add claude end to end through the real script(1) and a stand-in claude", { skip: !fs.existsSync("/usr/bin/script") }, async () => {
+  const home = tmp("addclaude3");
+  const fake = path.join(tmp("fakebin"), "claude");
+  write(fake, '#!/bin/sh\n[ "$1" = setup-token ] || exit 3\nprintf "Your OAuth token:\\n\\n%s\\n\\nStore this token securely.\\n" "' + FAKE_TOKEN + '" >/dev/tty 2>/dev/null || printf "%s\\n" "' + FAKE_TOKEN + '"\n');
+  fs.chmodSync(fake, 0o755);
+  // Quiet the stand-in's output in the test log: run script with stdout to /dev/null, as runInteractive would to a terminal.
+  const run = (bin, args, env) =>
+    new Promise((resolve) => {
+      const c = spawnSync(bin, args, { env, stdio: ["ignore", "ignore", "ignore"] });
+      resolve(c.status ?? 1);
+    });
+  const r = await runner.addSeat("claude", "e2e", { home, run, find: () => fake });
+  assert.equal(fs.readFileSync(path.join(r.dir, "token"), "utf8"), FAKE_TOKEN + "\n");
+  assert.deepEqual(fs.readdirSync(r.dir), ["token"]);
+});
+
+test("seat add gemini runs agy login with HOME=<seat>/home and checks --status", async () => {
+  const home = tmp("addgemini");
+  const calls = [];
+  const run = async (bin, args, env) => {
+    calls.push({ bin, args, home: env.HOME });
+    if (args.length === 1) write(path.join(env.HOME, ".gemini", "oauth_creds.json"), "{}");
+    return 0;
+  };
+  const r = await runner.addSeat("agy", undefined, { home, run, find: (n) => (n === "agy" ? "/fake/agy" : null) });
+  assert.equal(r.cli, "gemini");
+  assert.equal(r.dir, path.join(home, ".neo-runner", "seats", "agy", "seat-1"));
+  assert.deepEqual(calls.map((c) => c.args), [["login"], ["login", "--status"]]);
+  assert.ok(calls.every((c) => c.bin === "/fake/agy" && c.home === path.join(r.dir, "home")));
+  assert.equal(mode(path.join(r.dir, "home")), 0o700);
+  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).gemini, { open: 1, usable: 1 });
+  // --status says not signed in: nothing is kept.
+  await assert.rejects(runner.addSeat("gemini", "nope", { home, run: async (b, a) => (a.includes("--status") ? 1 : 0), find: () => "/fake/agy" }), /did not finish/);
+  assert.ok(!fs.existsSync(path.join(home, ".neo-runner", "seats", "agy", "nope")));
+});
+
+test("seat remove deletes only inside ~/.neo-runner/seats, never a Moongate seat or a symlink's target", () => {
+  const home = tmp("remove");
+  const own = path.join(home, ".neo-runner", "seats");
+  const old = path.join(home, ".moongate", "accounts");
+  write(path.join(own, "codex", "work", "auth.json"), "{}");
+  write(path.join(old, "codex", "legacy", "home", "auth.json"), "{}");
+  write(path.join(home, "precious", "keep.txt"), "keep");
+  fs.symlinkSync(path.join(home, "precious"), path.join(own, "codex", "linked"));
+
+  assert.deepEqual(runner.removeSeat("codex", "work", { home }), { cli: "codex", label: "work", dir: path.join(own, "codex", "work") });
+  assert.ok(!fs.existsSync(path.join(own, "codex", "work")));
+
+  assert.throws(() => runner.removeSeat("codex", "legacy", { home }), (e) => e instanceof runner.Refused && e.message.includes(path.join(old, "codex", "legacy")));
+  assert.ok(fs.existsSync(path.join(old, "codex", "legacy", "home", "auth.json")), "a Moongate seat must never be deleted");
+
+  runner.removeSeat("codex", "linked", { home });
+  assert.ok(!fs.existsSync(path.join(own, "codex", "linked")));
+  assert.equal(fs.readFileSync(path.join(home, "precious", "keep.txt"), "utf8"), "keep");
+
+  for (const bad of ["..", "../../precious", "a/b", "default"]) assert.throws(() => runner.removeSeat("codex", bad, { home }), runner.Refused);
+  assert.ok(fs.existsSync(own) && fs.existsSync(path.join(home, "precious")));
+  assert.throws(() => runner.removeSeat("codex", "ghost", { home }), /no codex seat "ghost"/);
+});
+
+test("seat CLI: usage errors exit 2, a Moongate seat exits 1 with its path, add needs a terminal", () => {
+  const home = tmp("seatcli");
+  write(path.join(home, ".moongate", "accounts", "agy", "old", "home", ".gemini", "oauth_creds.json"), "{}");
+  write(path.join(home, ".neo-runner", "seats", "claude", "seat-1", "token"), FAKE_TOKEN + "\n");
+  assert.equal(cli(["seat", "add", "openai"], home).code, 2);
+  assert.equal(cli(["seat", "add", "codex", "../x"], home).code, 2);
+  assert.equal(cli(["seat", "remove", "codex"], home).code, 2);
+  assert.equal(cli(["seat", "frob"], home).code, 2);
+  let r = cli(["seat", "add", "codex"], home);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /run it in a terminal/);
+  assert.ok(!fs.existsSync(path.join(home, ".neo-runner", "seats", "codex")), "nothing is made without a terminal");
+  r = cli(["seat", "remove", "gemini", "old"], home);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /never deletes/);
+  assert.ok(r.err.includes(path.join(home, ".moongate", "accounts", "agy", "old")));
+  assert.ok(fs.existsSync(path.join(home, ".moongate", "accounts", "agy", "old")));
+  r = cli(["seat", "remove", "claude", "seat-1"], home);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Removed claude seat "seat-1"/);
+  assert.ok(!r.out.includes("sk-ant"));
+});
+
+test("extractClaudeToken finds the last printed token, joins a wrapped one, and ignores text after it", () => {
+  assert.equal(runner.extractClaudeToken("nothing here"), null);
+  assert.equal(runner.extractClaudeToken("token: " + FAKE_TOKEN + "\n\nStore this token"), FAKE_TOKEN);
+  assert.equal(runner.extractClaudeToken(FAKE_TOKEN.slice(0, 50) + "\r\n" + FAKE_TOKEN.slice(50) + "\r\n\r\nStore"), FAKE_TOKEN);
+  // Wrapped at an 80-column terminal, then text straight after: only the width decides what is joined.
+  const at80 = "  " + FAKE_TOKEN.slice(0, 78) + "\r\n" + FAKE_TOKEN.slice(78) + "\r\nStore\r\n";
+  assert.equal(runner.extractClaudeToken(at80, 80), FAKE_TOKEN);
+  assert.equal(runner.extractClaudeToken(FAKE_TOKEN + "\nStore", 200), FAKE_TOKEN);
+  assert.equal(runner.extractClaudeToken("\u001b[2K\u001b[1G" + FAKE_TOKEN + "\u001b[0m\nStore"), FAKE_TOKEN);
+  assert.equal(runner.extractClaudeToken("sk-ant-oat01-short\n"), null);
+});
+
+test("the seat commands never contact Neo", () => {
+  const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
+  const seatSection = src.slice(src.indexOf("seat management (local only)"), src.indexOf("// ------------------------------------------------------------------ token usage"));
+  assert.ok(seatSection.length > 1000);
+  assert.ok(!/fetch\(|WebSocket|readToken\(/.test(seatSection));
+});
+
+test("README documents the seat commands and keeps updates manual", () => {
+  const text = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
+  for (const c of ["neo-runner seat add", "neo-runner seat list", "neo-runner seat remove", "never updates itself", "brew upgrade neo-runner"]) assert.ok(text.includes(c), c);
 });
