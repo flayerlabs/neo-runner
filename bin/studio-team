@@ -1,0 +1,936 @@
+#!/usr/bin/env node
+// studio-team: lead's CLI for managing its specialist team through the Studio OS daemon.
+// Zero dependencies (Node >= 18 global fetch). Uses only globals, so it runs whether Node loads it
+// as CommonJS or as an ES module. Only works inside a lead session: the daemon injects
+// STUDIO_LEAD_TOKEN and STUDIO_DAEMON_URL into lead's tmux environment and nowhere else.
+//
+// Exit codes: 0 ok, 1 daemon/other error, 2 usage, 3 not authorized (401/403),
+//             4 refused by a guardrail or conflict (409), 5 daemon unreachable, 6 not found (404).
+
+const USAGE = `studio-team: manage your specialist team (lead only)
+
+  studio-team ps                                     list specialists (role, model, status, mode, branch)
+  studio-team spawn <role> [--model <profile>] [--prompt <text>] [--experiment <expId>]
+                                                     staff a specialist (default model: the Opus builder);
+                                                     --experiment briefs it with that hypothesis
+  studio-team send <role> <prompt...>                brief a live specialist (auto mode only)
+  studio-team send <role> --stdin <<'EOF'            brief it with a multi-line prompt, read verbatim
+  ...
+  EOF
+  studio-team send <role> --thread <id> ...          the brief works on a Chief of Staff thread: pass the id
+                                                     from the handoff's [THREAD: <id>] tag so the founder can
+                                                     follow it (only tagged briefs join a thread)
+                                                     ALWAYS use this single-quoted heredoc for prompts with
+                                                     backticks, quotes, $ or several lines: zsh runs
+                                                     \`backticks\` and expands $vars inside "double quotes".
+  studio-team pause <role>                           pause a specialist
+  studio-team resume <role>                          hand a paused specialist back to auto
+  studio-team restart <role> [--model <profile>] [--prompt <text>] [--experiment <expId>]
+  studio-team restart <role> --stdin <<'EOF'         (brief read verbatim from a single-quoted heredoc)
+  ...
+  EOF
+                                                     fresh CLI + context window for the SAME agent, in place
+                                                     (same session, branch, blockers, deliverables); also
+                                                     brings a stopped specialist back. Use this, never
+                                                     kill + spawn, whenever a specialist needs a clean slate.
+  studio-team kill <role> [--remove-worktree]        retire a role for good (worktree kept unless asked);
+                                                     not for a fresh context window: that is restart
+  studio-team diff <role> [--stat]                   review its status, commits, diff and run summary
+  studio-team ab <role> --models <m1>,<m2> [--type <taskType>] [--title <t>] [--experiment <expId>] <prompt...>
+                                                     race models on one task from a pinned commit
+
+Intentional waits (the whole-team-idle watchdog nudges you after 6 idle minutes):
+  studio-team snooze <minutes> --reason "<what the team is waiting on>"
+                                                     declare a deliberate wait (a long CI run, a build, a render)
+                                                     so the watchdog stays quiet; max 180 minutes, the reason is
+                                                     logged, and it clears itself the moment a specialist starts
+                                                     working. Never use it to hide idle seats.
+
+Founder review cards (things the founder must see, play or sign off):
+  studio-team review --title <t> [--summary <1-2 plain sentences>] [--url <http(s) build/preview>]
+                     [--kind game_poc|web_preview|design_pen|doc|diff] [--stage <label>] [--effect <what Approve does>]
+                     [--judge "<rubric>"] [--screenshots a.png,b.png] [--videos clip.mp4,b.webm] [--doc <path.md>]
+                     [--pen <file.pen>] [--experiment <expId>]                 (alias: submit; paths are relative to your worktree)
+  --judge (alias --judge-rubric) is WHAT THE FOUNDER SHOULD JUDGE: 2-4 short "• quality: what good looks like"
+  lines, shown always-expanded above "If you approve". REQUIRED with --url or --kind game_poc: every playable
+  build and every A/B pair says exactly what to evaluate. Blind A/B: name pairs and qualities, never which arm or
+  model made which side. Multi-line: put real newlines in the quotes, write \\n, or pass --judge - to read stdin.
+  In .studio/review-ready.json the same field is "judgeRubric".
+  --videos are inline .mp4/.webm clips the founder plays on the card. Any review of motion, animation,
+  transitions or game feel needs a clip or --url; terminal run commands for the founder are refused.
+
+Chief of Staff threads (a CoS handoff or question carries [THREAD: <id>]):
+  studio-team thread-reply <id> "<concise answer>"   report back on the thread: CoS posts it in the founder's
+  studio-team thread-reply <id> --stdin <<'EOF'      chat and the thread shows Loop closed. Until you reply
+  ...                                                it shows as with you, never as done.
+  EOF
+  Works for lead (STUDIO_LEAD_TOKEN) and for a specialist answering a question CoS asked it directly
+  (STUDIO_SESSION_TOKEN).
+
+Founder on WhatsApp (when the founder messages you from the product's WhatsApp group):
+  studio-team wa-reply "<concise reply>"            reply in the founder's WhatsApp group (alias: whatsapp-reply)
+  studio-team wa-reply --stdin <<'EOF'              multi-line reply without shell-quoting trouble
+  ...
+  EOF
+  Or write the reply to .studio/whatsapp-reply.md in your worktree: it is sent once, then deleted.
+  Native WhatsApp formatting: *single-asterisk bold*, _italic_, • bullets. No **double asterisks**,
+  # headings or tables (they are converted, but write it right). Max ~3500 chars.
+  Note: submitting .studio/review-ready.json already pings WhatsApp automatically; only call wa-reply if
+  you want to replace it with a custom summary (sent within ~2s of the review, it replaces the ping and
+  keeps swipe-reply approve working).
+
+Objectives & experiments (tie non-trivial work to a measurable hypothesis):
+  studio-team objective ls
+  studio-team objective create --title <t> --metric <what you measure> [--baseline <v>] [--target <v>]
+                                [--description <text>]
+  studio-team objective update <objId> [--current <v>] [--target <v>] [--baseline <v>]
+                                [--status active|achieved|paused|dropped]
+  studio-team experiment ls
+  studio-team experiment create --objective <objId> --title <t> --hypothesis <h> --success <criteria>
+                                [--evidence live_ab|controlled_test|qualitative|spike]
+                                [--limitations <what the evidence cannot show>] [--roles design,fe]
+  studio-team experiment update <expId> [--status draft|running|evaluating] [--limitations <t>] [--roles <r,..>]
+                                [--disposition shipped|revisit|closed] [--next <one-line next step>]
+  studio-team experiment conclude <expId> --verdict win|loss|inconclusive
+                                --causality causal|association|anecdotal --outcome <what happened>
+                                [--observed "metric=value,metric2=value"] [--limitations <t>]
+                                [--status shipped|killed]
+                                [--disposition shipped|revisit|closed] [--next <one-line next step>]
+  A causal claim needs live_ab or controlled_test evidence; otherwise say association or anecdotal.
+
+Learnings (what this product, and the studio, now knows; read them before planning):
+  studio-team learning ls [--all]                    this product's learnings + every UNIVERSAL (studio-wide)
+                                                     one; --all includes superseded ones
+  studio-team learning add --category principle|preference|product_fact|validated_finding|hypothesis
+                           --title <t> --statement <what we now know> [--rationale <why / evidence>]
+                           [--experiment <expId>]
+  Always product-scoped: only the founder promotes a learning to universal. A validated_finding needs
+  --experiment naming a concluded experiment with a causal verdict; otherwise record a hypothesis.
+  Corrections, voice reviews and experiment verdicts are captured automatically; do not re-record them.
+
+Cross-product relays (ask a sibling product's lead for something instead of asking the founder to copy it over):
+  studio-team relays                                 inbound + outbound requests (rel_...) and sibling product slugs
+  studio-team relay <target-slug> [--title "<t>"] [--file <path> ...] "<request>"   (or --stdin / -)
+                                                     send a structured request to that product's lead; --file
+                                                     paths are relative to your worktree (no secrets, no ..).
+                                                     Prints the rel_ id and delivery: sent | queued | skipped
+  studio-team relay-reply <rel_id> --status accepted|in_progress|shipped|acknowledged|declined "<update>"   (or --stdin / -)
+                                                     answer a request sent to you; the requesting lead is told.
+                                                     shipped / acknowledged (an FYI, no build work) / declined close it
+  Every request and reply is also appended to .studio/cross-product-inbox.md.
+
+Testnet treasury (testnets only; never mainnet):
+  studio-team fund-testnet --to 0x... --amount 0.5 [--chain 763373] [--reason "why"]
+                                                     send testnet ETH from the studio treasury. Only works
+                                                     within a cap the founder set with auto-approve ON;
+                                                     otherwise it is refused: ask the founder on a Waiting on
+                                                     You card (they can send it in one click). Never ask for
+                                                     or paste a private key or a secret value anywhere.
+
+Guardrails (enforced by the daemon): never ned*/lead*, max live specialists per product,
+never touch a session the founder has taken over (manual), nothing while the product is paused.
+Prompts can also be piped: printf '%s' '...' | studio-team send fe -   (or --stdin; quote with <<'EOF', never "...")`;
+
+const EXIT = { ok: 0, error: 1, usage: 2, auth: 3, conflict: 4, unreachable: 5, notFound: 6 };
+
+function die(message, code) {
+  process.stderr.write(`studio-team: ${message}\n`);
+  process.exit(code);
+}
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  const valued = new Set([
+    "model",
+    "prompt",
+    "models",
+    "type",
+    "title",
+    "experiment",
+    "thread",
+    // objectives & experiments
+    "metric",
+    "baseline",
+    "target",
+    "current",
+    "description",
+    "objective",
+    "hypothesis",
+    "success",
+    "evidence",
+    "limitations",
+    "roles",
+    "verdict",
+    "causality",
+    "outcome",
+    "observed",
+    "status",
+    "disposition",
+    "next",
+    // treasury
+    "to",
+    "amount",
+    "chain",
+    "reason",
+    // review cards
+    "summary",
+    "url",
+    "kind",
+    "stage",
+    "effect",
+    "judge",
+    "judge-rubric",
+    "screenshots",
+    "videos",
+    "doc",
+    "pen",
+    // learnings
+    "category",
+    "statement",
+    "rationale",
+  ]);
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const name = (eq === -1 ? a.slice(2) : a.slice(2, eq)).toLowerCase();
+      if (name === "file" || name === "files") {
+        const v = eq === -1 ? argv[++i] : a.slice(eq + 1);
+        if (v === undefined) die(`--${name} needs a value.\n\n${USAGE}`, EXIT.usage);
+        flags.file = [...(flags.file || []), ...v.split(",").map((f) => f.trim()).filter(Boolean)];
+      } else if (valued.has(name)) {
+        const v = eq === -1 ? argv[++i] : a.slice(eq + 1);
+        if (v === undefined) die(`--${name} needs a value.\n\n${USAGE}`, EXIT.usage);
+        flags[name] = v;
+      } else if (name === "help") {
+        flags.help = true;
+      } else if (name === "remove-worktree" || name === "stat" || name === "json" || name === "all" || name === "stdin") {
+        flags[name] = true;
+      } else {
+        die(`unknown flag --${name}\n\n${USAGE}`, EXIT.usage);
+      }
+    } else if (a === "-h") {
+      flags.help = true;
+    } else {
+      positional.push(a);
+    }
+  }
+  return { positional, flags };
+}
+
+async function readStdin() {
+  if (process.stdin.isTTY) return "";
+  const chunks = [];
+  for await (const c of process.stdin) chunks.push(c);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/** Joins the rest of the args as the prompt; "-" (or nothing, when piped) reads stdin. */
+async function promptFrom(words) {
+  if (words.length === 1 && words[0] === "-") return (await readStdin()).trim();
+  if (words.length === 0) return (await readStdin()).trim();
+  return words.join(" ").trim();
+}
+
+function requireRole(role, cmd) {
+  if (!role) die(`${cmd} needs a <role>.\n\n${USAGE}`, EXIT.usage);
+  return role;
+}
+
+async function api(method, path, body) {
+  const token = process.env.STUDIO_LEAD_TOKEN;
+  if (!token) {
+    die(
+      "STUDIO_LEAD_TOKEN is not set. studio-team only works inside the lead session Studio OS spawned (respawn lead if it predates v0.2).",
+      EXIT.auth
+    );
+  }
+  return request(method, `/api/lead${path}`, { "x-studio-lead-token": token }, body);
+}
+
+/** A specialist's own session API (STUDIO_SESSION_TOKEN): only thread-reply uses it. */
+async function sessionApi(method, path, body) {
+  const token = process.env.STUDIO_SESSION_TOKEN;
+  if (!token) {
+    die("neither STUDIO_LEAD_TOKEN nor STUDIO_SESSION_TOKEN is set: run this inside a session Studio OS spawned (restart it if it predates thread replies).", EXIT.auth);
+  }
+  return request(method, `/api/session${path}`, { "x-studio-session-token": token }, body);
+}
+
+// Bundled with neo-runner. STUDIO_DAEMON_URL is Neo's public URL (neo-runner sets it to the URL this Mac paired
+// with). When it is unset, or still points at a local daemon's loopback address (a session that moved here from a
+// local Studio OS daemon), use the paired URL from ~/.neo-runner/config.json, so the CLI never talks to a dead or
+// paused local daemon. Globals and built-ins only, so it runs as CommonJS or as an ES module.
+function isLoopbackUrl(url) {
+  try {
+    const h = new URL(url).hostname;
+    return h === "localhost" || h === "[::1]" || h === "::1" || /^127\./.test(h);
+  } catch {
+    return false;
+  }
+}
+
+function pairedNeoBase() {
+  const get = typeof process.getBuiltinModule === "function" ? process.getBuiltinModule : null;
+  if (!get) return null;
+  const fs = get("node:fs");
+  const nodePath = get("node:path");
+  const os = get("node:os");
+  // The same ~/.neo-runner the runner reads (HOME, as os.homedir() reads it).
+  let config;
+  try {
+    config = JSON.parse(fs.readFileSync(nodePath.join(os.homedir(), ".neo-runner", "config.json"), "utf8"));
+  } catch {
+    return null;
+  }
+  const b = config && typeof config.base === "string" ? config.base.trim() : "";
+  return /^https?:\/\/[^\s]+$/i.test(b) ? b.replace(/\/+$/, "") : null;
+}
+
+function daemonBase() {
+  const fromEnv = String(process.env.STUDIO_DAEMON_URL || "").trim();
+  if (fromEnv && !isLoopbackUrl(fromEnv)) return fromEnv.replace(/\/+$/, "");
+  return pairedNeoBase() || (fromEnv || "http://127.0.0.1:4310").replace(/\/+$/, "");
+}
+
+async function request(method, fullPath, authHeaders, body) {
+  const base = daemonBase();
+  let res;
+  try {
+    res = await fetch(`${base}${fullPath}`, {
+      method,
+      headers: {
+        ...authHeaders,
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch (err) {
+    die(`cannot reach the Studio OS daemon at ${base} (${err.cause?.code || err.message}).`, EXIT.unreachable);
+  }
+  const text = await res.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { error: text };
+  }
+  if (!res.ok) {
+    const msg = (data && data.error) || `HTTP ${res.status}`;
+    const code =
+      res.status === 401 || res.status === 403
+        ? EXIT.auth
+        : res.status === 409
+        ? EXIT.conflict
+        : res.status === 404
+        ? EXIT.notFound
+        : res.status === 400
+        ? EXIT.usage
+        : EXIT.error;
+    die(`${res.status === 409 ? "refused" : "error"} (${res.status}): ${msg}`, code);
+  }
+  return data;
+}
+
+function pad(s, n) {
+  s = String(s ?? "");
+  return s.length >= n ? s : s + " ".repeat(n - s.length);
+}
+
+function printTeam(data) {
+  const p = data.product || {};
+  const lines = [
+    `product ${p.slug} [${p.status}]  specialists live ${data.live}/${data.cap}  default model ${data.defaultModel}`,
+  ];
+  const team = data.team || [];
+  if (team.length === 0) {
+    lines.push("(no specialists yet: studio-team spawn <role> --prompt \"...\")");
+  } else {
+    lines.push(
+      [pad("ROLE", 12), pad("MODEL", 18), pad("STATUS", 15), pad("MODE", 7), pad("ALIVE", 6), pad("DIRTY", 6), "BRANCH"].join(" ")
+    );
+    for (const s of team) {
+      lines.push(
+        [
+          pad(s.role + (s.isAbSandbox ? "*" : ""), 12),
+          pad(s.modelProfile, 18),
+          pad(s.status, 15),
+          pad(s.controlMode, 7),
+          pad(s.alive ? "yes" : "no", 6),
+          pad(s.dirtyCount, 6),
+          s.branch,
+        ].join(" ")
+      );
+    }
+    if (team.some((s) => s.isAbSandbox)) lines.push("* = A/B sandbox run");
+    if (team.some((s) => s.controlMode === "manual")) {
+      lines.push("manual = the founder has taken over; do not send to it until it is back in auto.");
+    }
+  }
+  console.log(lines.join("\n"));
+}
+
+function printRelays(data) {
+  const relays = data.relays || [];
+  const sibs = (data.siblingProducts || []).map((p) => `${p.slug} (${p.name})`);
+  const lines = [`sibling products: ${sibs.length ? sibs.join(", ") : "none"}`];
+  if (relays.length === 0) {
+    lines.push('no cross-product requests yet: studio-team relay <slug> --title "..." "<request>"');
+  } else {
+    for (const r of relays) {
+      const inbound = r.toProductId === data.productId;
+      const dir = inbound ? `IN  <- ${r.fromProductSlug}` : `OUT -> ${r.toProductSlug}`;
+      lines.push(`${r.id}  ${pad(dir, 22)} ${pad(r.status, 12)} ${String(r.createdAt).slice(0, 16)}  ${r.title}`);
+      if (r.replyText) lines.push(`    reply (${String(r.replyAt || "").slice(0, 16)}): ${r.replyText.replace(/\s+/g, " ").slice(0, 200)}`);
+      for (const f of r.files || []) lines.push(`    file: ${f.absolutePath}`);
+    }
+  }
+  console.log(lines.join("\n"));
+}
+
+async function main() {
+  const { positional, flags } = parseArgs(process.argv.slice(2));
+  const [cmd, ...rest] = positional;
+  if (flags.help || !cmd || cmd === "help") {
+    console.log(USAGE);
+    process.exit(cmd || flags.help ? EXIT.ok : EXIT.usage);
+  }
+  const out = (data, human) => (flags.json ? console.log(JSON.stringify(data, null, 2)) : human(data));
+
+  switch (cmd) {
+    case "ps":
+    case "ls":
+    case "team": {
+      out(await api("GET", "/team"), printTeam);
+      break;
+    }
+    case "spawn": {
+      const role = requireRole(rest[0], "spawn");
+      if (rest.length > 1) die(`spawn takes one role; put the brief in --prompt "...".`, EXIT.usage);
+      const body = { role };
+      if (flags.model) body.modelProfile = flags.model;
+      if (flags.prompt) body.prompt = flags.prompt === "-" ? (await readStdin()).trim() : flags.prompt;
+      if (flags.experiment) body.experimentId = flags.experiment;
+      out(await api("POST", "/team/spawn", body), (d) => {
+        console.log(
+          `spawned ${d.session.role} (${d.session.modelProfile}) on ${d.session.branch}${d.reusedWorktree ? " [reused worktree]" : ""}${
+            d.experimentId ? ` for ${d.experimentId}` : ""
+          }; ${
+            d.briefed ? "brief queued (sent once its CLI is ready)" : "no brief: send one with studio-team send " + d.session.role + " \"...\""
+          }`
+        );
+        for (const w of d.warnings || []) console.log(`warning: ${w}`);
+      });
+      break;
+    }
+    case "send": {
+      const role = requireRole(rest[0], "send");
+      if (flags.stdin && rest.length > 1) {
+        die(`send takes the prompt from stdin OR from arguments, not both. Use: studio-team send ${role} --stdin <<'EOF' ... EOF`, EXIT.usage);
+      }
+      if (flags.stdin && process.stdin.isTTY) {
+        die(`send --stdin needs the prompt on stdin: studio-team send ${role} --stdin <<'EOF'\n...\nEOF`, EXIT.usage);
+      }
+      const prompt = flags.stdin ? (await readStdin()).trim() : await promptFrom(rest.slice(1));
+      if (!prompt) {
+        die(`send needs a prompt: studio-team send ${role} --stdin <<'EOF' ... EOF  (single-quoted heredoc: safe with backticks, quotes and newlines)`, EXIT.usage);
+      }
+      const threadId = typeof flags.thread === "string" ? flags.thread.trim() : "";
+      out(await api("POST", `/team/${encodeURIComponent(role)}/send`, threadId ? { prompt, threadId } : { prompt }), () =>
+        console.log(`sent to ${role} (${prompt.length} chars)${threadId ? ` on thread ${threadId}` : ""}`)
+      );
+      break;
+    }
+    case "thread-reply": {
+      const threadId = (rest[0] || "").trim();
+      if (!threadId) die(`thread-reply needs a thread id: studio-team thread-reply <id> "<answer>" (the id from [THREAD: <id>]).`, EXIT.usage);
+      if (flags.stdin && rest.length > 1) die(`thread-reply takes the answer from stdin OR from arguments, not both.`, EXIT.usage);
+      const message = flags.stdin ? (await readStdin()).trim() : await promptFrom(rest.slice(1));
+      if (!message) die(`thread-reply needs an answer: studio-team thread-reply ${threadId} --stdin <<'EOF' ... EOF`, EXIT.usage);
+      const path = `/threads/${encodeURIComponent(threadId)}/reply`;
+      const data = process.env.STUDIO_LEAD_TOKEN ? await api("POST", path, { message }) : await sessionApi("POST", path, { message });
+      out(data, () => console.log(`replied on thread ${threadId}: the founder sees it in their CoS chat`));
+      break;
+    }
+    case "pause":
+    case "resume": {
+      const role = requireRole(rest[0], cmd);
+      out(await api("POST", `/team/${encodeURIComponent(role)}/${cmd}`), (d) =>
+        console.log(`${role} ${cmd === "pause" ? "paused" : "resumed"} (mode ${d.controlMode})`)
+      );
+      break;
+    }
+    case "restart": {
+      const role = requireRole(rest[0], "restart");
+      if (flags.stdin && (rest.length > 1 || flags.prompt)) {
+        die(`restart takes the brief from stdin OR from --prompt/arguments, not both. Use: studio-team restart ${role} --stdin <<'EOF' ... EOF`, EXIT.usage);
+      }
+      if (flags.stdin && process.stdin.isTTY) {
+        die(`restart --stdin needs the brief on stdin: studio-team restart ${role} --stdin <<'EOF'\n...\nEOF`, EXIT.usage);
+      }
+      if (!flags.stdin && rest.length > 1) die(`restart takes one role; put the brief in --prompt "..." or --stdin.`, EXIT.usage);
+      const body = {};
+      if (flags.model) body.modelProfile = flags.model;
+      if (flags.experiment) body.experimentId = flags.experiment;
+      if (flags.stdin) {
+        const prompt = (await readStdin()).trim();
+        if (!prompt) die(`restart --stdin got an empty brief: studio-team restart ${role} --stdin <<'EOF' ... EOF`, EXIT.usage);
+        body.prompt = prompt;
+      } else if (flags.prompt) {
+        body.prompt = flags.prompt === "-" ? (await readStdin()).trim() : flags.prompt;
+      }
+      out(await api("POST", `/team/${encodeURIComponent(role)}/restart`, body), (d) => {
+        console.log(
+          `restarted ${d.session.role} in place (${d.session.modelProfile}) on ${d.session.branch}${d.wasAlive ? "" : " [was stopped]"}${
+            d.experimentId ? ` for ${d.experimentId}` : ""
+          }; ${
+            d.briefed ? "brief queued (sent once its CLI is ready)" : "no brief: send one with studio-team send " + d.session.role + " \"...\""
+          }`
+        );
+        for (const w of d.warnings || []) console.log(`warning: ${w}`);
+      });
+      break;
+    }
+    case "kill": {
+      const role = requireRole(rest[0], "kill");
+      const body = flags["remove-worktree"] ? { removeWorktree: true } : {};
+      out(await api("POST", `/team/${encodeURIComponent(role)}/kill`, body), (d) =>
+        console.log(`killed ${role}${d.removedWorktree ? " and removed its worktree" : "; worktree and branch kept"}`)
+      );
+      break;
+    }
+    case "diff": {
+      const role = requireRole(rest[0], "diff");
+      out(await api("GET", `/team/${encodeURIComponent(role)}/diff`), (d) => {
+        const parts = [
+          `== ${d.role} (${d.modelProfile}) on ${d.branch}${d.alive ? "" : " [stopped]"}${d.baseSha ? ` vs ${d.baseSha.slice(0, 7)}` : ""}`,
+          `-- status\n${d.status.trim() || "(clean)"}`,
+          `-- commits\n${d.log.trim() || "(none)"}`,
+          `-- .studio/run-summary.md\n${d.runSummary ? d.runSummary.trim() : "(not written yet)"}`,
+        ];
+        if (!flags.stat) parts.push(`-- diff\n${d.diff.trim() || "(no changes)"}`);
+        console.log(parts.join("\n\n"));
+      });
+      break;
+    }
+    case "ab": {
+      const role = requireRole(rest[0], "ab");
+      const models = String(flags.models || "")
+        .split(",")
+        .map((m) => m.trim())
+        .filter(Boolean);
+      if (models.length < 2) die(`ab needs --models <m1>,<m2> (2 to 4 profiles).`, EXIT.usage);
+      const prompt = await promptFrom(rest.slice(1));
+      if (!prompt) die(`ab needs a task prompt.`, EXIT.usage);
+      const body = { role, prompt, modelProfiles: models };
+      if (flags.type) body.taskType = flags.type;
+      if (flags.title) body.title = flags.title;
+      if (flags.experiment) body.experimentId = flags.experiment;
+      out(await api("POST", "/team/ab", body), (d) => {
+        console.log(
+          `A/B ${d.taskId} for ${role} from ${String(d.baseSha).slice(0, 7)}: ${d.title}${d.experimentId ? ` [${d.experimentId}]` : ""}`
+        );
+        for (const r of d.runs) console.log(`  ${r.modelProfile}  run=${r.id}  branch=${r.branch}`);
+        console.log("Review each run with the founder in the A/B Compare view; the founder picks the winner.");
+      });
+      break;
+    }
+    case "review":
+    case "submit": {
+      if (rest.length > 0) die(`review takes flags only; put the title in --title "...".`, EXIT.usage);
+      out(await api("POST", "/deliverables", await reviewBody(flags)), (d) => {
+        const c = d.deliverable;
+        console.log(`review card ${c.id} is in the founder's Ready for Review queue: "${c.title}" (${c.kind})`);
+        if (c.judgeRubric) console.log(`what to judge:\n${c.judgeRubric}`);
+      });
+      break;
+    }
+    case "wa-reply":
+    case "whatsapp-reply": {
+      const message = flags.stdin ? (await readStdin()).trim() : await promptFrom(rest);
+      if (!message) die(`wa-reply needs a message: studio-team wa-reply "All good: ..." (or --stdin).`, EXIT.usage);
+      out(await api("POST", "/whatsapp/reply", { message }), () =>
+        console.log(`sent to the founder on WhatsApp (${message.length} chars)`)
+      );
+      break;
+    }
+    case "snooze": {
+      const [mins, ...extra] = rest;
+      const minutes = Number(mins);
+      if (!mins || !Number.isInteger(minutes) || minutes < 1) {
+        die(`snooze needs whole <minutes>: studio-team snooze 45 --reason "waiting on the CI soak run".`, EXIT.usage);
+      }
+      if (extra.length > 0) die(`snooze takes one number; put the reason in --reason "...".`, EXIT.usage);
+      const reason = String(flags.reason || "").trim();
+      if (!reason) die(`snooze needs --reason "<what the team is waiting on>".`, EXIT.usage);
+      out(await api("POST", "/snooze", { minutes, reason }), (d) =>
+        console.log(
+          `stall watchdog snoozed for ${d.minutes}m (until ${d.until})${d.minutes < minutes ? ` (capped from ${minutes}m)` : ""}; clears itself when a specialist starts working.`
+        )
+      );
+      break;
+    }
+    case "relays": {
+      out(await api("GET", "/relays"), printRelays);
+      break;
+    }
+    case "relay": {
+      const [to, ...words] = rest;
+      if (!to) die(`relay needs a <target-slug>: studio-team relay moongate --title "..." "<request>" (see: studio-team relays).`, EXIT.usage);
+      const body = flags.stdin ? (await readStdin()).trim() : await promptFrom(words);
+      if (!body) die(`relay needs a request: studio-team relay ${to} "<request>" (or --stdin).`, EXIT.usage);
+      const req = { to, body };
+      if (flags.title) req.title = flags.title;
+      if (flags.file && flags.file.length) req.files = flags.file;
+      out(await api("POST", "/relay", req), (d) => {
+        const r = d.dispatch;
+        const how =
+          d.delivery.status === "sent"
+            ? `delivered to ${r.toProductName}'s lead`
+            : d.delivery.status === "queued"
+              ? `queued: ${r.toProductName}'s lead is busy, it goes in the moment it is idle`
+              : `skipped typing it: ${d.delivery.reason || "their lead is unavailable"} (logged in their .studio/cross-product-inbox.md; delivered once their lead is back in auto)`;
+        console.log(`${r.id} -> ${r.toProductSlug}: "${r.title}"\ndelivery: ${d.delivery.status} (${how})`);
+        for (const f of r.files || []) console.log(`  file: ${f.absolutePath}`);
+        console.log(`You will get a CROSS-PRODUCT UPDATE when they reply. Check any time: studio-team relays`);
+      });
+      break;
+    }
+    case "relay-reply": {
+      const [id, ...words] = rest;
+      if (!id) die(`relay-reply needs a <rel_id>: studio-team relay-reply rel_... --status accepted "<update>".`, EXIT.usage);
+      const status = flags.status || "accepted";
+      const message = flags.stdin ? (await readStdin()).trim() : await promptFrom(words);
+      if (!message) die(`relay-reply needs a message: studio-team relay-reply ${id} --status ${status} "<update>" (or --stdin).`, EXIT.usage);
+      out(await api("POST", `/relay/${encodeURIComponent(id)}/reply`, { status, message }), (d) => {
+        const r = d.dispatch;
+        console.log(`${r.id} is now ${r.status}; ${r.fromProductName}'s lead ${d.delivery.status === "sent" ? "has been told" : d.delivery.status === "queued" ? "will be told when idle" : `was not typed to (${d.delivery.reason || "unavailable"}), the update is in their inbox file`}.`);
+      });
+      break;
+    }
+    case "objective":
+    case "objectives":
+    case "obj": {
+      await objectiveCmd(rest, flags, out);
+      break;
+    }
+    case "experiment":
+    case "experiments":
+    case "exp": {
+      await experimentCmd(rest, flags, out);
+      break;
+    }
+    case "learning":
+    case "learnings":
+    case "learn": {
+      await learningCmd(rest, flags, out);
+      break;
+    }
+    case "fund-testnet":
+    case "fund": {
+      const body = {
+        toAddress: need(flags, "to", "fund-testnet"),
+        amountEth: need(flags, "amount", "fund-testnet"),
+      };
+      if (flags.chain !== undefined) {
+        const chainId = Number(flags.chain);
+        if (!Number.isInteger(chainId)) die("--chain must be a numeric chain id (e.g. 763373 for Ink Sepolia).", EXIT.usage);
+        body.chainId = chainId;
+      }
+      if (flags.reason) body.reason = flags.reason;
+      out(await api("POST", "/treasury/fund", body), (d) => {
+        const f = d.funded;
+        console.log(`sent ${f.amountEth} ETH on chain ${f.chainId} from "${f.walletLabel}" (${f.from}) to ${f.to}\ntx ${f.txHash}`);
+      });
+      break;
+    }
+    default:
+      die(`unknown command "${cmd}".\n\n${USAGE}`, EXIT.usage);
+  }
+}
+
+function need(flags, name, sub) {
+  const v = flags[name];
+  if (v === undefined || String(v).trim() === "") die(`${sub} needs --${name}.\n\n${USAGE}`, EXIT.usage);
+  return String(v);
+}
+
+/** Copies the named flags that were given into `body` under their API field names. */
+function pick(flags, map) {
+  const body = {};
+  for (const [flag, field] of Object.entries(map)) if (flags[flag] !== undefined) body[field] = flags[flag];
+  return body;
+}
+
+/**
+ * `studio-team review` flags -> the deliverable API body. A playable build (--url / --kind game_poc)
+ * must say what to judge: the founder cannot evaluate a build without knowing which qualities matter.
+ */
+async function reviewBody(flags) {
+  const body = { title: need(flags, "title", "review") };
+  Object.assign(
+    body,
+    pick(flags, {
+      summary: "summary",
+      url: "reviewUrl",
+      kind: "kind",
+      stage: "stage",
+      effect: "approvalEffect",
+      doc: "docPath",
+      pen: "penFile",
+      experiment: "experimentId",
+    })
+  );
+  if (flags.screenshots !== undefined) {
+    body.screenshots = String(flags.screenshots)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (flags.videos !== undefined) {
+    body.videos = String(flags.videos)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  let judge = flags.judge ?? flags["judge-rubric"];
+  if (judge === "-") judge = await readStdin();
+  // Agents often write a literal \n inside single quotes; treat it as a line break.
+  if (typeof judge === "string") judge = judge.replace(/\\n/g, "\n").trim();
+  if (judge) body.judgeRubric = judge;
+  if (!judge && (body.reviewUrl || body.kind === "game_poc")) {
+    die(
+      `a playable review needs --judge: 2-4 short lines on exactly what the founder should evaluate, e.g.\n` +
+        `  --judge "• Art direction: which side has the stronger palette and silhouette\\n• Feel: controls, camera, core loop"`,
+      EXIT.usage
+    );
+  }
+  return body;
+}
+
+function progress(o) {
+  return `${o.targetMetric}: ${o.baselineValue ?? "?"} -> now ${o.currentValue ?? "?"} -> target ${o.targetValue ?? "?"}`;
+}
+
+function experimentLine(e, indent) {
+  const verdict = e.verdict ? ` ${String(e.verdict).toUpperCase()} (${e.causality}, by ${e.evaluatorRole || "?"})` : "";
+  const links = `links ${e.counts.tasks}t/${e.counts.deliverables}d/${e.counts.blockers}b`;
+  const lines = [
+    `${indent}${e.id} [${e.status}] ${e.title}  {${e.evidenceType}}${verdict}  ${links}${
+      e.assignedRoles.length ? `  roles ${e.assignedRoles.join(",")}` : ""
+    }`,
+    `${indent}  hypothesis: ${e.hypothesis}`,
+    `${indent}  success:    ${e.successCriteria}`,
+  ];
+  if (e.evidenceLimitations) lines.push(`${indent}  limits:     ${e.evidenceLimitations}`);
+  if (e.outcomeSummary) lines.push(`${indent}  outcome:    ${e.outcomeSummary}`);
+  if (e.observedMetrics) {
+    lines.push(
+      `${indent}  observed:   ${Object.entries(e.observedMetrics)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ")}`
+    );
+  }
+  return lines.join("\n");
+}
+
+function printObjectives(d) {
+  const list = d.objectives || [];
+  if (list.length === 0) {
+    console.log('no objectives yet: studio-team objective create --title "..." --metric "..." --baseline ... --target ...');
+    return;
+  }
+  const lines = [];
+  for (const o of list) {
+    lines.push(`${o.id} [${o.status}] ${o.title}  (${progress(o)})  owner ${o.ownerRole}`);
+    if (o.experiments.length === 0) lines.push("    (no experiments: studio-team experiment create --objective " + o.id + " ...)");
+    for (const e of o.experiments) lines.push(experimentLine(e, "    "));
+  }
+  console.log(lines.join("\n"));
+}
+
+async function objectiveCmd(rest, flags, out) {
+  const [sub, id] = rest;
+  switch (sub || "ls") {
+    case "ls":
+    case "list":
+      out(await api("GET", "/objectives"), printObjectives);
+      return;
+    case "create":
+    case "new": {
+      const body = {
+        title: need(flags, "title", "objective create"),
+        targetMetric: need(flags, "metric", "objective create"),
+        ...pick(flags, { baseline: "baselineValue", target: "targetValue", current: "currentValue", description: "description" }),
+      };
+      out(await api("POST", "/objectives", body), (d) =>
+        console.log(`objective ${d.objective.id} "${d.objective.title}" (${progress(d.objective)})`)
+      );
+      return;
+    }
+    case "update":
+    case "set": {
+      if (!id) die(`objective update needs <objId>.`, EXIT.usage);
+      const body = pick(flags, {
+        title: "title",
+        metric: "targetMetric",
+        baseline: "baselineValue",
+        target: "targetValue",
+        current: "currentValue",
+        description: "description",
+        status: "status",
+      });
+      if (Object.keys(body).length === 0) die(`objective update: nothing to change (e.g. --current 34%).`, EXIT.usage);
+      out(await api("PATCH", `/objectives/${encodeURIComponent(id)}`, body), (d) =>
+        console.log(`objective ${d.objective.id} [${d.objective.status}] (${progress(d.objective)})`)
+      );
+      return;
+    }
+    default:
+      die(`unknown objective subcommand "${sub}" (ls | create | update).`, EXIT.usage);
+  }
+}
+
+async function experimentCmd(rest, flags, out) {
+  const [sub, id] = rest;
+  switch (sub || "ls") {
+    case "ls":
+    case "list":
+      out(await api("GET", "/experiments"), (d) => {
+        const list = d.experiments || [];
+        if (list.length === 0) {
+          console.log("no experiments yet: studio-team experiment create --objective <objId> ...");
+          return;
+        }
+        console.log(list.map((e) => `${experimentLine(e, "")}\n  objective:  ${e.objectiveId} ${e.objectiveTitle}`).join("\n"));
+      });
+      return;
+    case "create":
+    case "new": {
+      const body = {
+        objectiveId: need(flags, "objective", "experiment create"),
+        title: need(flags, "title", "experiment create"),
+        hypothesis: need(flags, "hypothesis", "experiment create"),
+        successCriteria: need(flags, "success", "experiment create"),
+        ...pick(flags, { evidence: "evidenceType", limitations: "evidenceLimitations", roles: "assignedRoles", status: "status" }),
+      };
+      out(await api("POST", "/experiments", body), (d) => {
+        console.log(`experiment ${d.experiment.id} [${d.experiment.status}] ${d.experiment.title} {${d.experiment.evidenceType}}`);
+        console.log(`link work to it: studio-team spawn <role> --experiment ${d.experiment.id} --prompt "..."`);
+      });
+      return;
+    }
+    case "update":
+    case "set": {
+      if (!id) die(`experiment update needs <expId>.`, EXIT.usage);
+      const body = pick(flags, {
+        title: "title",
+        hypothesis: "hypothesis",
+        success: "successCriteria",
+        evidence: "evidenceType",
+        limitations: "evidenceLimitations",
+        roles: "assignedRoles",
+        status: "status",
+        disposition: "disposition",
+        next: "nextStep",
+      });
+      if (Object.keys(body).length === 0) die(`experiment update: nothing to change.`, EXIT.usage);
+      out(await api("PATCH", `/experiments/${encodeURIComponent(id)}`, body), (d) =>
+        console.log(`experiment ${d.experiment.id} [${d.experiment.status}] ${d.experiment.title}`)
+      );
+      return;
+    }
+    case "conclude": {
+      if (!id) die(`experiment conclude needs <expId>.`, EXIT.usage);
+      const body = {
+        verdict: need(flags, "verdict", "experiment conclude"),
+        causality: need(flags, "causality", "experiment conclude"),
+        outcomeSummary: need(flags, "outcome", "experiment conclude"),
+        ...pick(flags, {
+          observed: "observedMetrics",
+          limitations: "evidenceLimitations",
+          status: "status",
+          evidence: "evidenceType",
+          disposition: "disposition",
+          next: "nextStep",
+        }),
+      };
+      out(await api("POST", `/experiments/${encodeURIComponent(id)}/conclude`, body), (d) => {
+        const e = d.experiment;
+        console.log(`concluded ${e.id}: ${String(e.verdict).toUpperCase()} (${e.causality}, ${e.evidenceType}) -> ${e.status}`);
+        for (const w of d.warnings || []) console.log(`warning: ${w}`);
+      });
+      return;
+    }
+    default:
+      die(`unknown experiment subcommand "${sub}" (ls | create | update | conclude).`, EXIT.usage);
+  }
+}
+
+const SOURCE_LABEL = {
+  founder_correction: "founder correction",
+  voice_review: "voice review",
+  experiment_verdict: "experiment verdict",
+  ab_winner: "A/B winner",
+  manual: "founder",
+  agent: "agent",
+};
+
+function learningLine(l) {
+  const scope = l.scope === "universal" ? `UNIVERSAL from ${l.productSlug || "a removed product"}` : "product";
+  const lines = [
+    `${l.id} [${scope}] {${l.category}}${l.status === "superseded" ? ` SUPERSEDED${l.supersededById ? ` by ${l.supersededById}` : ""}` : ""}  ${l.title}`,
+    `  ${l.statement}`,
+  ];
+  if (l.proposal) lines.push(`  proposed:   ${l.proposal}`);
+  if (l.change) lines.push(`  changed to: ${l.change}`);
+  if (l.rationale) lines.push(`  why:        ${l.rationale}`);
+  lines.push(`  source:     ${SOURCE_LABEL[l.sourceKind] || l.sourceKind}${l.sourceRefId ? ` (${l.sourceRefId})` : ""}, ${String(l.createdAt).slice(0, 10)}, by ${l.createdBy}`);
+  return lines.join("\n");
+}
+
+async function learningCmd(rest, flags, out) {
+  const [sub] = rest;
+  switch (sub || "ls") {
+    case "ls":
+    case "list":
+      out(await api("GET", `/learnings${flags.all ? "?superseded=1" : ""}`), (d) => {
+        const list = d.learnings || [];
+        if (list.length === 0) {
+          console.log('no learnings yet: studio-team learning add --category principle --title "..." --statement "..."');
+          return;
+        }
+        const universal = list.filter((l) => l.scope === "universal");
+        const own = list.filter((l) => l.scope !== "universal");
+        const parts = [];
+        if (universal.length) parts.push(`== UNIVERSAL (studio-wide, ${universal.length})`, ...universal.map(learningLine));
+        if (own.length) parts.push(`== THIS PRODUCT (${own.length})`, ...own.map(learningLine));
+        console.log(parts.join("\n"));
+      });
+      return;
+    case "add":
+    case "create":
+    case "new": {
+      if (flags.status !== undefined) die("learning add takes no --status; the founder supersedes learnings.", EXIT.usage);
+      const body = {
+        category: need(flags, "category", "learning add"),
+        title: need(flags, "title", "learning add"),
+        statement: need(flags, "statement", "learning add"),
+        ...pick(flags, { rationale: "rationale", experiment: "experimentId" }),
+      };
+      out(await api("POST", "/learnings", body), (d) =>
+        console.log(`learning ${d.learning.id} [product] {${d.learning.category}} ${d.learning.title}`)
+      );
+      return;
+    }
+    default:
+      die(`unknown learning subcommand "${sub}" (ls | add).`, EXIT.usage);
+  }
+}
+
+main().catch((err) => die(err && err.stack ? err.stack : String(err), EXIT.error));

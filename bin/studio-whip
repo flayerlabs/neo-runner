@@ -1,0 +1,213 @@
+#!/usr/bin/env node
+// studio-whip: the Company Whip's CLI on the Studio OS daemon.
+// Zero dependencies (Node >= 18 global fetch). Uses only globals, so it runs whether Node loads it
+// as CommonJS or as an ES module. Only works inside a whip session: the daemon injects
+// STUDIO_WHIP_TOKEN and STUDIO_DAEMON_URL into whip's tmux environment and nowhere else.
+//
+// Exit codes: 0 ok, 1 daemon/other error, 2 usage, 3 not authorized (401/403),
+//             4 refused by a guardrail (409), 5 daemon unreachable, 6 not found (404), 7 cooldown (429).
+
+const USAGE = `studio-whip: the Company Whip's lever on an idle team (whip only)
+
+  studio-whip status                       read-only picture: live sessions (working vs idle),
+                                           open blockers, pending reviews, Claude/Codex seats
+  studio-whip nudge-lead "<message>"       challenge lead when specialists sit idle without a
+                                           good reason; say who, for how long, and what fits them
+  studio-whip nudge-lead --stdin <<'EOF'   the same, message read from stdin (no quoting trouble)
+  ...
+  EOF
+  studio-whip --help                       this guide
+
+Guardrails (enforced by the daemon): the nudge goes to lead only, never to a specialist; it is refused
+while lead is mid-turn, in manual/paused mode (the founder has it), or on a CLI dialog, and while the
+product is paused; one nudge per product every 15 minutes (exit 7 says when to retry).
+Never use it to ask for an earlier human or external date: raise scope inside the dates that exist.
+Add --json to any command for raw output.`;
+
+const EXIT = { ok: 0, error: 1, usage: 2, auth: 3, conflict: 4, unreachable: 5, notFound: 6, cooldown: 7 };
+
+function die(message, code) {
+  process.stderr.write(`studio-whip: ${message}\n`);
+  process.exit(code);
+}
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
+    if (a === "-h" || a === "--help") flags.help = true;
+    else if (a === "--stdin") flags.stdin = true;
+    else if (a === "--json") flags.json = true;
+    else if (a.startsWith("--")) die(`unknown flag ${a}\n\n${USAGE}`, EXIT.usage);
+    else positional.push(a);
+  }
+  return { positional, flags };
+}
+
+async function readStdin() {
+  if (process.stdin.isTTY) return "";
+  const chunks = [];
+  for await (const c of process.stdin) chunks.push(c);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+const base = daemonBase;
+
+// Bundled with neo-runner. STUDIO_DAEMON_URL is Neo's public URL (neo-runner sets it to the URL this Mac paired
+// with). When it is unset, or still points at a local daemon's loopback address (a session that moved here from a
+// local Studio OS daemon), use the paired URL from ~/.neo-runner/config.json, so the CLI never talks to a dead or
+// paused local daemon. Globals and built-ins only, so it runs as CommonJS or as an ES module.
+function isLoopbackUrl(url) {
+  try {
+    const h = new URL(url).hostname;
+    return h === "localhost" || h === "[::1]" || h === "::1" || /^127\./.test(h);
+  } catch {
+    return false;
+  }
+}
+
+function pairedNeoBase() {
+  const get = typeof process.getBuiltinModule === "function" ? process.getBuiltinModule : null;
+  if (!get) return null;
+  const fs = get("node:fs");
+  const nodePath = get("node:path");
+  const os = get("node:os");
+  // The same ~/.neo-runner the runner reads (HOME, as os.homedir() reads it).
+  let config;
+  try {
+    config = JSON.parse(fs.readFileSync(nodePath.join(os.homedir(), ".neo-runner", "config.json"), "utf8"));
+  } catch {
+    return null;
+  }
+  const b = config && typeof config.base === "string" ? config.base.trim() : "";
+  return /^https?:\/\/[^\s]+$/i.test(b) ? b.replace(/\/+$/, "") : null;
+}
+
+function daemonBase() {
+  const fromEnv = String(process.env.STUDIO_DAEMON_URL || "").trim();
+  if (fromEnv && !isLoopbackUrl(fromEnv)) return fromEnv.replace(/\/+$/, "");
+  return pairedNeoBase() || (fromEnv || "http://127.0.0.1:4310").replace(/\/+$/, "");
+}
+
+async function request(method, path, { body, auth } = {}) {
+  const headers = {};
+  if (auth) {
+    const token = process.env.STUDIO_WHIP_TOKEN;
+    if (!token) {
+      die("STUDIO_WHIP_TOKEN is not set. studio-whip only works inside the whip session Studio OS spawned (respawn whip if it predates the nudge).", EXIT.auth);
+    }
+    headers.authorization = `Bearer ${token}`;
+  }
+  if (body !== undefined) headers["content-type"] = "application/json";
+  let res;
+  try {
+    res = await fetch(`${base()}${path}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  } catch (err) {
+    die(`cannot reach the Studio OS daemon at ${base()} (${err.cause?.code || err.message}).`, EXIT.unreachable);
+  }
+  const text = await res.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { error: text };
+  }
+  if (!res.ok) {
+    const msg = (data && data.error) || `HTTP ${res.status}`;
+    const code =
+      res.status === 401 || res.status === 403
+        ? EXIT.auth
+        : res.status === 409
+        ? EXIT.conflict
+        : res.status === 429
+        ? EXIT.cooldown
+        : res.status === 404
+        ? EXIT.notFound
+        : res.status === 400
+        ? EXIT.usage
+        : EXIT.error;
+    die(`${res.status === 409 || res.status === 429 ? "refused" : "error"} (${res.status}): ${msg}`, code);
+  }
+  return data;
+}
+
+function minsAgo(iso) {
+  const t = Date.parse(iso || "");
+  if (!Number.isFinite(t)) return "?";
+  return `${Math.max(0, Math.round((Date.now() - t) / 60_000))}m`;
+}
+
+function printStatus({ sessions, blockers, deliverables, seats }) {
+  const lines = [];
+  const live = sessions.filter((s) => s.alive && s.status !== "stopped");
+  const working = live.filter((s) => s.status === "working" || s.status === "starting");
+  const idle = live.filter((s) => s.status === "idle");
+  lines.push(`sessions: ${live.length} live, ${working.length} working, ${idle.length} idle`);
+  for (const s of live) {
+    const tags = [s.controlMode !== "auto" ? s.controlMode : null, s.isAbSandbox ? "A/B" : null, s.taskRunId ? "task" : null]
+      .filter(Boolean)
+      .join(",");
+    const summary = s.liveSummary && s.liveSummary.text ? `  ${s.liveSummary.text}` : "";
+    lines.push(`  ${s.role.padEnd(12)} ${String(s.status).padEnd(15)} last activity ${minsAgo(s.lastActivityAt)} ago${tags ? ` [${tags}]` : ""}${summary}`);
+  }
+  const open = blockers.filter((b) => b.status === "open");
+  lines.push(`open blockers (waiting on the founder): ${open.length}`);
+  for (const b of open) lines.push(`  ${b.id} ${b.role || ""}: ${b.title} (${minsAgo(b.createdAt)} old)`);
+  const pending = deliverables.filter((d) => d.status === "pending");
+  lines.push(`pending reviews: ${pending.length}`);
+  for (const d of pending) lines.push(`  ${d.id} ${d.role || ""}: ${d.title} (${minsAgo(d.createdAt)} old)`);
+  if (!seats || !seats.available || !seats.pools || seats.pools.length === 0) {
+    lines.push("seats: no Moongate seat pool on this machine");
+  } else {
+    lines.push(`seats: ${seats.pools.map((p) => `${p.label} ${p.openCount}/${p.usableCount} open`).join(", ")}`);
+  }
+  console.log(lines.join("\n"));
+}
+
+async function main() {
+  const { positional, flags } = parseArgs(process.argv.slice(2));
+  const [cmd, ...rest] = positional;
+  if (flags.help || cmd === "help") {
+    console.log(USAGE);
+    process.exit(EXIT.ok);
+  }
+  if (!cmd) {
+    console.log(USAGE);
+    process.exit(EXIT.usage);
+  }
+
+  switch (cmd) {
+    case "status": {
+      // One token-authenticated call, scoped by the daemon to this whip's own product. The owner routes
+      // (/api/products/:id/*, /api/seats) answer 401 when the daemon runs with STUDIO_OWNER_PASSWORD.
+      const s = await request("GET", "/api/whip/status", { auth: true });
+      const data = {
+        sessions: s.sessions || [],
+        blockers: s.blockers || [],
+        deliverables: s.deliverables || [],
+        seats: s.seats || null,
+      };
+      if (flags.json) console.log(JSON.stringify(data, null, 2));
+      else printStatus(data);
+      break;
+    }
+    case "nudge-lead":
+    case "nudge": {
+      const message = (flags.stdin || (rest.length === 1 && rest[0] === "-") ? await readStdin() : rest.join(" ")).trim();
+      if (!message) die(`nudge-lead needs a message: studio-whip nudge-lead "fe idle 40m; pull the deferred onboarding polish"`, EXIT.usage);
+      const data = await request("POST", "/api/whip/nudge-lead", { body: { message }, auth: true });
+      if (flags.json) console.log(JSON.stringify(data, null, 2));
+      else console.log(`nudged ${data.deliveredTo} (${message.length} chars); next nudge allowed at ${data.nextAllowedAt}`);
+      break;
+    }
+    default:
+      die(`unknown command "${cmd}"\n\n${USAGE}`, EXIT.usage);
+  }
+}
+
+main().catch((err) => die(err && err.message ? err.message : String(err), EXIT.error));

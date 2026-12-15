@@ -1,6 +1,6 @@
 {
   "name": "@flayerlabs/neo-runner",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Connect your Mac to Neo so your AI crew runs locally on your own hardware",
   "type": "module",
   "license": "MIT",

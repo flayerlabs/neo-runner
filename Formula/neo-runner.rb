@@ -1,8 +1,8 @@
 class NeoRunner < Formula
   desc "Connect your Mac to Neo so your AI crew runs locally on your own hardware"
   homepage "https://github.com/flayerlabs/neo-runner"
-  url "https://github.com/flayerlabs/neo-runner.git", using: :git, tag: "v0.3.0"
-  version "0.3.0"
+  url "https://github.com/flayerlabs/neo-runner.git", using: :git, tag: "v0.3.1"
+  version "0.3.1"
   license "MIT"
 
   depends_on :macos
@@ -10,6 +10,8 @@ class NeoRunner < Formula
   depends_on "tmux"
 
   def install
+    # bin/ carries the bundled studio-team and studio-whip CLIs too. They stay in libexec/bin, off the global PATH:
+    # the runner puts that folder on PATH for its agent panes only.
     libexec.install "bin", "lib", "package.json"
     # Homebrew's own node and tmux come first on PATH, so the "#!/usr/bin/env node" shebang resolves to them even
     # under launchd, whose default PATH has neither.
@@ -52,6 +54,9 @@ class NeoRunner < Formula
   end
 
   test do
-    assert_match "0.3.0", shell_output("#{bin}/neo-runner --version")
+    assert_match "0.3.1", shell_output("#{bin}/neo-runner --version")
+    assert_predicate libexec/"bin/studio-team", :executable?
+    assert_predicate libexec/"bin/studio-whip", :executable?
+    refute_predicate bin/"studio-team", :exist?
   end
 end

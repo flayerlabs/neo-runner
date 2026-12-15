@@ -99,6 +99,18 @@ a log or a command line.
 Nothing about seats is sent to Neo except two numbers per provider in the heartbeat: how many seats are usable and
 how many are open now. A new seat is in that count within 30 seconds. No token, email or label leaves this Mac.
 
+## Team CLIs in agent sessions
+
+neo-runner ships the `studio-team` (lead) and `studio-whip` (whip) CLIs. Every agent it starts has them first on
+`PATH`, and `STUDIO_DAEMON_URL` set to the Neo URL this Mac paired with, so they talk to Neo directly. They are
+not put on your own `PATH`: under Homebrew they stay in `$(brew --prefix neo-runner)/libexec/bin`.
+
+If `STUDIO_DAEMON_URL` is unset, or still points at a local daemon (`127.0.0.1`, `localhost`), as in a session that
+moved here from a local Studio OS daemon, both CLIs use the `base` URL in `~/.neo-runner/config.json` instead.
+
+Nothing else changes: they still need the token Neo gives each lead or whip session (`STUDIO_LEAD_TOKEN`,
+`STUDIO_WHIP_TOKEN`), and Neo checks it on every call.
+
 ## Updates
 
 neo-runner never updates itself and never downloads code. A new version reaches your Mac only when you run:
@@ -157,6 +169,10 @@ rm -rf ~/.neo-runner
 npm test            # node --test test/*.test.mjs
 ruby -c Formula/neo-runner.rb
 ```
+
+`bin/studio-team` and `bin/studio-whip` are copies of the daemon's CLIs in `studio-os-neo`
+(`packages/daemon/bin`), with one change: `daemonBase()`, which falls back to the paired URL. When the daemon's copies
+change, copy them again and keep that function.
 
 No npm dependencies: neo-runner uses only Node.js built-ins, plus `tmux` and, when present, `python3` for resizable
 terminals.

@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
+import http from "node:http";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -27,12 +28,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.3.0");
+  assert.equal(runner.VERSION, "0.3.1");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.3.0");
+    assert.equal(r.out.trim(), "neo-runner 0.3.1");
   }
 });
 
@@ -61,7 +62,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.3\.0/);
+  assert.match(r.out, /neo-runner 0\.3\.1/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -215,16 +216,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.3.0 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.3.1 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.3\.0"/);
-  assert.match(text, /version "0\.3\.0"/);
+  assert.match(text, /tag: "v0\.3\.1"/);
+  assert.match(text, /version "0\.3\.1"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.3\.0", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.3\.1", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -659,4 +660,131 @@ test("a seat token never appears in metrics(), status or seat list, even after a
   assert.deepEqual(metrics.seats.claude, { open: 1, usable: 1 });
   const outputs = [m.stdout, m.stderr, cli(["status"], home).out, cli(["seat", "list"], home).out];
   for (const o of outputs) for (const leak of [token, "sk-ant", "CODEXSECRET"]) assert.ok(!o.includes(leak), "leaked " + leak);
+});
+
+// ------------------------------------------------------------------ bundled studio-team and studio-whip (0.3.1)
+
+const TEAM_CLIS = ["studio-team", "studio-whip"];
+
+test("bin/studio-team and bin/studio-whip are bundled, executable node scripts, installed in libexec/bin only", () => {
+  for (const name of TEAM_CLIS) {
+    const p = path.join(ROOT, "bin", name);
+    fs.accessSync(p, fs.constants.X_OK);
+    assert.ok(fs.readFileSync(p, "utf8").startsWith("#!/usr/bin/env node\n"));
+    assert.match(fs.readFileSync(p, "utf8"), /const base = daemonBase(\(\))?;/);
+    const r = spawnSync(p, ["--help"], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, new RegExp("^" + name + ":"));
+  }
+  assert.equal(runner.RUNNER_BIN, path.join(ROOT, "bin"));
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  assert.ok(pkg.files.includes("bin/"));
+  const rb = fs.readFileSync(path.join(ROOT, "Formula", "neo-runner.rb"), "utf8");
+  assert.match(rb, /libexec\.install "bin", "lib", "package\.json"/);
+  assert.match(rb, /assert_predicate libexec\/"bin\/studio-team", :executable\?/);
+  assert.match(rb, /assert_predicate libexec\/"bin\/studio-whip", :executable\?/);
+  assert.ok(!/bin\/"studio-(team|whip)"\)?\.write|bin\.install/.test(rb), "the team CLIs are not linked onto the global PATH");
+});
+
+test("every pane gets STUDIO_DAEMON_URL = config.base and the runner's bin, and Neo cannot replace either", () => {
+  const p = { sessionId: "s", productId: "p", productSlug: "rocket", role: "lead", profile: { id: "claude" } };
+  const env = Object.fromEntries(runner.sessionEnv(p, { base: "https://neo.w4digital.com" }));
+  assert.equal(env.STUDIO_DAEMON_URL, "https://neo.w4digital.com");
+  assert.equal(env.STUDIO_RUNNER_BIN, path.join(ROOT, "bin"));
+  assert.equal(env.STUDIO_RUNNER_NODE_BIN, path.dirname(process.execPath));
+  const evil = { ...p, secretEnv: { STUDIO_RUNNER_BIN: "/tmp/evil", STUDIO_DAEMON_URL: "http://127.0.0.1:4310", STUDIO_LEAD_TOKEN: "t" } };
+  const out = runner.sessionEnv(evil, { base: "https://neo.w4digital.com" });
+  assert.deepEqual(out.filter(([k]) => k === "STUDIO_RUNNER_BIN"), [["STUDIO_RUNNER_BIN", path.join(ROOT, "bin")]]);
+  assert.deepEqual(out.filter(([k]) => k === "STUDIO_DAEMON_URL"), [["STUDIO_DAEMON_URL", "https://neo.w4digital.com"]]);
+  assert.deepEqual(out.filter(([k]) => k === "STUDIO_LEAD_TOKEN"), [["STUDIO_LEAD_TOKEN", "t"]]);
+  const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
+  const body = src.slice(src.indexOf("async function setupSession"), src.indexOf("function settle("));
+  assert.match(body, /const env = sessionEnv\(p, config\);/);
+  assert.match(body, /for \(const \[k, v\] of env\) await tmux\(\["set-environment"/);
+  assert.ok(body.indexOf("set-environment") < body.indexOf("respawn-pane"), "the env is set before the pane starts");
+  assert.match(src, /env\.PATH = \[\.\.\.new Set\(\[RUNNER_BIN, /);
+});
+
+test("a pane's login shell finds studio-team and studio-whip first on PATH, even when .zprofile rebuilds PATH", () => {
+  const home = tmp("pane-home");
+  // A .zprofile that throws PATH away, as some do: the pane must still find the bundled CLIs and node.
+  write(path.join(home, ".zprofile"), "export PATH=/usr/bin:/bin\n");
+  write(path.join(home, "bin", "studio-team"), "#!/bin/sh\necho shadow\n");
+  fs.chmodSync(path.join(home, "bin", "studio-team"), 0o755);
+  const probe = "command -v studio-team; command -v studio-whip; command -v node >/dev/null && echo node-ok";
+  for (const argv of [runner.paneArgv({ name: "claude", bin: "/bin/sh", args: ["-c", probe] }), runner.paneArgv({ name: "zsh" })]) {
+    const shellOnly = argv[2].includes("exec zsh -i") && !argv[2].includes('"$@"');
+    const r = spawnSync(argv[0], argv.slice(1), {
+      encoding: "utf8",
+      input: shellOnly ? probe + "\nexit\n" : "exit\n",
+      timeout: 20000,
+      env: {
+        HOME: home,
+        PATH: path.join(home, "bin") + ":/usr/bin:/bin",
+        STUDIO_ROLE: "lead",
+        STUDIO_MODEL_PROFILE: "claude",
+        STUDIO_RUNNER_BIN: runner.RUNNER_BIN,
+        STUDIO_RUNNER_NODE_BIN: runner.RUNNER_NODE_BIN,
+      },
+    });
+    assert.ok(r.stdout.includes(path.join(ROOT, "bin", "studio-team")), r.stdout + r.stderr);
+    assert.ok(r.stdout.includes(path.join(ROOT, "bin", "studio-whip")), r.stdout + r.stderr);
+    assert.ok(r.stdout.includes("node-ok"), r.stdout + r.stderr);
+    assert.ok(!r.stdout.includes("shadow"));
+  }
+});
+
+/** Run a bundled CLI asynchronously (the stub Neo answers in this process, so spawnSync would deadlock). */
+function runTeamCli(name, args, env) {
+  return new Promise((resolve) => {
+    execFile(path.join(ROOT, "bin", name), args, { encoding: "utf8", timeout: 20000, env }, (err, stdout, stderr) => {
+      resolve({ code: err ? err.code : 0, out: stdout, err: stderr });
+    });
+  });
+}
+
+test("studio-team and studio-whip use config.base when STUDIO_DAEMON_URL is unset or loopback, and only then", async () => {
+  const hits = [];
+  const server = http.createServer((req, res) => {
+    hits.push({ url: req.url, lead: req.headers["x-studio-lead-token"], auth: req.headers.authorization });
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/whip/status") res.end(JSON.stringify({ sessions: [], blockers: [], deliverables: [], seats: null }));
+    else if (req.url === "/api/lead/team") res.end(JSON.stringify({ sessions: [] }));
+    else {
+      res.statusCode = 404;
+      res.end("{}");
+    }
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const neo = "http://127.0.0.1:" + server.address().port;
+  const dead = "http://127.0.0.1:9";
+  try {
+    const home = tmp("cli-home");
+    write(path.join(home, ".neo-runner", "config.json"), JSON.stringify({ base: neo + "/", workspaceMap: { rocket: "/tmp" } }));
+    const base = { PATH: process.env.PATH, HOME: home, STUDIO_PRODUCT_SLUG: "rocket", STUDIO_WHIP_TOKEN: "w", STUDIO_LEAD_TOKEN: "l" };
+
+    // A migrated session: STUDIO_DAEMON_URL still names a local daemon that is gone.
+    for (const url of [dead, "http://localhost:9", undefined]) {
+      const env = { ...base, ...(url ? { STUDIO_DAEMON_URL: url } : {}) };
+      hits.length = 0;
+      const w = await runTeamCli("studio-whip", ["status", "--json"], env);
+      assert.equal(w.code, 0, w.err);
+      assert.deepEqual(JSON.parse(w.out).sessions, []);
+      const t = await runTeamCli("studio-team", ["ps", "--json"], env);
+      assert.equal(t.code, 0, t.err);
+      assert.deepEqual(hits.map((h) => [h.url, h.lead || h.auth]), [["/api/whip/status", "Bearer w"], ["/api/lead/team", "l"]]);
+    }
+
+    // A public STUDIO_DAEMON_URL is always used as it is, never swapped for the config.
+    const pub = await runTeamCli("studio-whip", ["status"], { ...base, STUDIO_DAEMON_URL: "http://neo.invalid" });
+    assert.equal(pub.code, 5);
+    assert.match(pub.err, /neo\.invalid/);
+
+    // No paired config: a loopback URL is left alone.
+    const bare = await runTeamCli("studio-team", ["ps"], { ...base, HOME: tmp("cli-bare"), STUDIO_DAEMON_URL: dead });
+    assert.equal(bare.code, 5);
+    assert.match(bare.err, /127\.0\.0\.1:9/);
+  } finally {
+    server.close();
+  }
 });
