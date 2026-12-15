@@ -975,6 +975,11 @@ test("ensureClaudeHook writes Neo's three hooks into settings.local.json and kee
   assert.match(cmd("Notification"), /\\"event\\":\\"needs_approval\\"/);
   assert.match(cmd("Stop"), /"\$STUDIO_DAEMON_URL\/api\/hooks\/agent-event"/);
   assert.match(cmd("Stop"), /\$STUDIO_SESSION_ID/);
+  // Authenticated with the runner token, read when the hook runs: no token is ever written into the file.
+  for (const e of ["UserPromptSubmit", "Stop", "Notification"]) {
+    assert.match(cmd(e), /TOK="\$\(cat "\$HOME\/\.neo-runner\/token" 2>\/dev\/null \|\| printf '%s' "\$STUDIO_SESSION_TOKEN"\)"/);
+    assert.match(cmd(e), /-H "Authorization: Bearer \$TOK"/);
+  }
   assert.deepEqual(settings, { hooks: runner.neoClaudeHooks() });
   assert.match(fs.readFileSync(path.join(wt, ".git", "info", "exclude"), "utf8"), /^\/\.claude\/settings\.local\.json$/m);
   assert.equal(bareGit(wt, ["status", "--porcelain"]), "");
@@ -998,6 +1003,42 @@ test("ensureClaudeHook merges into the owner's settings without clobbering or du
   assert.equal(s.hooks.Stop.length, 2);
   assert.equal(s.hooks.Stop[0].hooks[0].command, "say done");
   assert.equal(hookCount(s), 3);
+});
+
+test("ensureClaudeHook upgrades an unauthenticated legacy hook in place, never duplicating it", () => {
+  const wt = gitRepo("hook-legacy");
+  const legacy = (status) =>
+    `if [ -n "$STUDIO_SESSION_ID" ] && [ -n "$STUDIO_DAEMON_URL" ]; then curl -s --max-time 2 -X POST "$STUDIO_DAEMON_URL/api/hooks/agent-event" -H 'Content-Type: application/json' -d "{\\"sessionId\\":\\"$STUDIO_SESSION_ID\\",\\"event\\":\\"${status}\\"}" >/dev/null 2>&1 || true; fi`;
+  const mine = { model: "opus", hooks: {
+    UserPromptSubmit: [{ matcher: "", hooks: [{ type: "command", command: legacy("working") }] }],
+    Stop: [{ matcher: "", hooks: [{ type: "command", command: "say done" }, { type: "command", command: legacy("idle") }] }, { matcher: "", hooks: [{ type: "command", command: legacy("idle") }] }],
+    Notification: [{ matcher: "", hooks: [{ type: "command", command: legacy("needs_approval") }] }],
+  } };
+  const file = path.join(wt, ".claude", "settings.local.json");
+  write(file, JSON.stringify(mine));
+  const r = runner.ensureClaudeHook(wt, { git: bareGit, baseUrl: "https://neo.w4digital.com/" });
+  assert.equal(r.status, "upgraded");
+  const s = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(s.model, "opus");
+  assert.equal(hookCount(s), 3);
+  // In place: the owner's hook keeps its spot, the duplicate legacy entry is gone.
+  assert.deepEqual(s.hooks.Stop.map((e) => e.hooks.length), [2]);
+  assert.equal(s.hooks.Stop[0].hooks[0].command, "say done");
+  const want = runner.neoClaudeHooks({ baseUrl: "https://neo.w4digital.com" });
+  for (const e of ["UserPromptSubmit", "Stop", "Notification"]) {
+    const cmd = s.hooks[e].flatMap((x) => x.hooks).find((h) => h.command.includes(runner.HOOK_ENDPOINT)).command;
+    assert.equal(cmd, want[e][0].hooks[0].command);
+    assert.match(cmd, /-H "Authorization: Bearer \$TOK"/);
+    // A migrated worktree whose STUDIO_DAEMON_URL is still loopback posts to Neo's public URL.
+    assert.match(cmd, /case "\$U" in ''\|http:\/\/127\.0\.0\.1\*\|http:\/\/localhost\*\) U='https:\/\/neo\.w4digital\.com';; esac/);
+    assert.match(cmd, /"\$U\/api\/hooks\/agent-event"/);
+  }
+  // Settled: a second call changes nothing.
+  const before = fs.readFileSync(file, "utf8");
+  assert.equal(runner.ensureClaudeHook(wt, { git: bareGit, baseUrl: "https://neo.w4digital.com" }).status, "present");
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+  // A base URL that is not a plain origin is never baked into the shell command.
+  assert.equal(runner.neoClaudeHooks({ baseUrl: "https://x'; rm -rf ~; '" }).Stop[0].hooks[0].command, runner.neoClaudeHooks().Stop[0].hooks[0].command);
 });
 
 test("ensureClaudeHook leaves alone a committed settings.json that wires them, a tracked or broken local file", () => {
@@ -1026,7 +1067,7 @@ test("ensureClaudeHook leaves alone a committed settings.json that wires them, a
 test("setupSession installs the hook for Claude sessions only, and it can never fail a spawn", () => {
   const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
   const body = src.slice(src.indexOf("async function setupSession"), src.indexOf("function settle("));
-  assert.match(body, /if \(cli\.name === "claude"\) ensureClaudeHook\(cwd\);/);
+  assert.match(body, /if \(cli\.name === "claude"\) ensureClaudeHook\(cwd, \{ baseUrl: config\.base \}\);/);
   const fn = src.slice(src.indexOf("export function ensureClaudeHook"), src.indexOf("// ---", src.indexOf("export function ensureClaudeHook")));
   assert.match(fn, /catch \(err\) \{\n    return \{ status: "skipped"/);
 });
