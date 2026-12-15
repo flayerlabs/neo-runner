@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.0");
+  assert.equal(runner.VERSION, "0.4.1");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.0");
+    assert.equal(r.out.trim(), "neo-runner 0.4.1");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.0/);
+  assert.match(r.out, /neo-runner 0\.4\.1/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -217,16 +217,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.0 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.1 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.0"/);
-  assert.match(text, /version "0\.4\.0"/);
+  assert.match(text, /tag: "v0\.4\.1"/);
+  assert.match(text, /version "0\.4\.1"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.0", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.1", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -259,9 +259,9 @@ test("probeSeatCapacity counts a Claude token or CLAUDE_CONFIG_DIR login, and Co
   write(path.join(root, "claude", "cfg", ".credentials.json"), "{}");
   write(path.join(root, "claude", "cfg2", ".claude.json"), "{}");
   write(path.join(root, "claude", "bare", "notes.txt"), "x");
-  write(path.join(root, "codex", "direct", "auth.json"), "{}");
-  write(path.join(root, "codex", "home", "home", "auth.json"), "{}");
-  write(path.join(root, "codex", "dotcodex", "home", ".codex", "auth.json"), "{}");
+  write(path.join(root, "codex", "direct", "auth.json"), '{"n":1}');
+  write(path.join(root, "codex", "home", "home", "auth.json"), '{"n":2}');
+  write(path.join(root, "codex", "dotcodex", "home", ".codex", "auth.json"), '{"n":3}');
   write(path.join(root, "codex", "empty", "auth.json"), "");
   const caps = runner.probeSeatCapacity({ home, roots: [root], env: { PATH: "" } });
   assert.deepEqual(caps.claude, { open: 3, usable: 3 });
@@ -274,9 +274,9 @@ test("seat list groups by provider with label, status and source, and never prin
   const own = path.join(home, ".neo-runner", "seats");
   const old = path.join(home, ".moongate", "accounts");
   write(path.join(own, "claude", "seat-1", "token"), FAKE_TOKEN + "\n");
-  write(path.join(own, "claude", "seat-2", "token"), FAKE_TOKEN + "\n");
+  write(path.join(own, "claude", "seat-2", "token"), FAKE_TOKEN.replace("xyzXY", "xyzX2") + "\n");
   write(path.join(own, "claude", "seat-2", "state.json"), JSON.stringify({ resetsAt: new Date(Date.now() + 3600000).toISOString() }));
-  write(path.join(old, "claude", "someone@example.com", "token"), FAKE_TOKEN + "\n");
+  write(path.join(old, "claude", "someone@example.com", "token"), FAKE_TOKEN.replace("xyzXY", "xyzX3") + "\n");
   write(path.join(old, "claude", "default", "token"), FAKE_TOKEN + "\n");
   write(path.join(own, "codex", "work", "auth.json"), '{"tokens":{"access_token":"CODEX_SECRET_VALUE"}}');
   write(path.join(own, "codex", "work", "state.json"), JSON.stringify({ out: true }));
@@ -1138,7 +1138,7 @@ test("seat state.json: out of credits as Moongate writes it, switched off, and c
   const home = tmp("seat-state");
   const own = path.join(home, ".neo-runner", "seats", "claude");
   const now = Date.now();
-  for (const n of ["ok", "outobj", "off", "cooling", "coolstr", "past"]) write(path.join(own, n, "token"), tokenFor(n[0]));
+  for (const n of ["ok", "outobj", "off", "cooling", "coolstr", "past"]) write(path.join(own, n, "token"), tokenFor(n));
   write(path.join(own, "outobj", "state.json"), JSON.stringify({ until: null, out: { why: "Your credit balance is too low", at: 1 }, lastUsed: 0 }));
   write(path.join(own, "off", "state.json"), JSON.stringify({ until: null, out: null, builds: false }));
   write(path.join(own, "cooling", "state.json"), JSON.stringify({ coolingUntil: now + 3600000 }));
@@ -1185,4 +1185,172 @@ test("pickLocalSeat rotates by the lastUsed in state.json and writes it back to 
   write(path.join(own, "c", "state.json"), "{ broken");
   runner.markSeatUsed(path.join(own, "c"), now);
   assert.equal(fs.readFileSync(path.join(own, "c", "state.json"), "utf8"), "{ broken");
+});
+
+// ------------------------------------------------------------------ 0.4.1: one login is one seat
+
+/** An unsigned JWT with these claims (the runner decodes, never verifies). */
+const jwt = (claims) => ["e30", Buffer.from(JSON.stringify(claims)).toString("base64url"), "sig"].join(".");
+/** A Codex auth.json as "codex login" writes it, for one user in one ChatGPT workspace. */
+function codexAuth({ sub, email, account, refresh }) {
+  const auth = { "https://api.openai.com/auth": { chatgpt_account_id: account, chatgpt_plan_type: "team" } };
+  return JSON.stringify({
+    auth_mode: "chatgpt",
+    OPENAI_API_KEY: null,
+    tokens: {
+      id_token: jwt({ sub, email, ...auth }),
+      access_token: jwt({ sub, ...auth, "https://api.openai.com/profile": { email } }),
+      refresh_token: refresh,
+      account_id: account,
+    },
+    last_refresh: new Date().toISOString(),
+  });
+}
+
+test("seatIdentity: Codex seats in one Team workspace are different seats; the same user is the same seat", () => {
+  const home = tmp("ident-codex");
+  const own = path.join(home, ".neo-runner", "seats", "codex");
+  const team = "acct-team-123";
+  write(path.join(own, "alice", "auth.json"), codexAuth({ sub: "auth0|alice", email: "alice@example.com", account: team, refresh: "rt_alice_1" }));
+  write(path.join(own, "bob", "auth.json"), codexAuth({ sub: "auth0|bob", email: "bob@example.com", account: team, refresh: "rt_bob_1" }));
+  // Alice signed in again (new refresh token), the login under home/.codex this time.
+  write(path.join(own, "alice2", "home", ".codex", "auth.json"), codexAuth({ sub: "auth0|alice", email: "Alice@Example.com", account: team, refresh: "rt_alice_2" }));
+  // Alice in her personal workspace: another subscription, another seat.
+  write(path.join(own, "alice-plus", "auth.json"), codexAuth({ sub: "auth0|alice", email: "alice@example.com", account: "acct-personal", refresh: "rt_alice_3" }));
+  const id = (l) => runner.seatIdentity("codex", path.join(own, l));
+  for (const l of ["alice", "bob", "alice2", "alice-plus"]) assert.match(id(l), /^codex:[0-9a-f]{64}$/);
+  assert.notEqual(id("alice"), id("bob"), "same account_id, different sub: two seats");
+  assert.equal(id("alice"), id("alice2"));
+  assert.notEqual(id("alice"), id("alice-plus"));
+  // Opaque: no part of the login is in it.
+  for (const l of ["alice", "bob"]) for (const leak of ["alice", "bob", team, "auth0", "rt_"]) assert.ok(!id(l).includes(leak));
+  assert.equal(runner.seatIdentity("codex", path.join(own, "missing")), null);
+  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).codex, { open: 3, usable: 3 });
+});
+
+test("seatIdentity: Claude by token, .credentials.json, .claude.json or Moongate's identity.json; agy by its Google login", () => {
+  const home = tmp("ident-claude");
+  const c = path.join(home, ".neo-runner", "seats", "claude");
+  write(path.join(c, "a", "token"), tokenFor("a") + "\n");
+  write(path.join(c, "a-copy", "token"), "  " + tokenFor("a") + "  \n");
+  write(path.join(c, "b", "token"), tokenFor("b") + "\n");
+  write(path.join(c, "cfg", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "at-x", refreshToken: "rt-x" } }));
+  write(path.join(c, "cfg-copy", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "at-y", refreshToken: "rt-x" } }));
+  write(path.join(c, "u1", ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "u-1", emailAddress: "p@example.com", organizationUuid: "org-1" } }));
+  write(path.join(c, "u1-other-org", ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "u-1", emailAddress: "p@example.com", organizationUuid: "org-2" } }));
+  write(path.join(c, "mg", "token"), tokenFor("m"));
+  write(path.join(c, "mg", "identity.json"), JSON.stringify({ email: "Q@example.com" }));
+  write(path.join(c, "mg2", "token"), tokenFor("n"));
+  write(path.join(c, "mg2", "identity.json"), JSON.stringify({ email: "q@example.com" }));
+  const id = (l) => runner.seatIdentity("claude", path.join(c, l));
+  assert.equal(id("a"), id("a-copy"));
+  assert.notEqual(id("a"), id("b"));
+  assert.equal(id("cfg"), runner.seatIdentity("claude", path.join(c, "cfg")));
+  const same = (x, y) => runner.seatIdentities("claude", path.join(c, x)).some((i) => runner.seatIdentities("claude", path.join(c, y)).includes(i));
+  assert.ok(same("cfg", "cfg-copy"));
+  assert.ok(!same("u1", "u1-other-org"));
+  assert.ok(same("mg", "mg2"), "Moongate's identity.json email ties two tokens of one account");
+  assert.ok(!same("a", "b"));
+  for (const l of ["a", "cfg", "u1", "mg"]) assert.ok(!id(l).includes("sk-ant") && !id(l).includes("example"));
+
+  const g = path.join(home, ".neo-runner", "seats", "agy");
+  write(path.join(g, "g1", "home", ".gemini", "oauth_creds.json"), JSON.stringify({ id_token: jwt({ sub: "g-1", email: "g@example.com" }), refresh_token: "r1" }));
+  write(path.join(g, "g2", "home", ".gemini", "google_accounts.json"), JSON.stringify({ active: "G@example.com", old: [] }));
+  write(path.join(g, "g2", "home", ".gemini", "antigravity-cli", "settings.json"), "{}");
+  write(path.join(g, "g3", "home", ".gemini", "oauth_creds.json"), JSON.stringify({ id_token: jwt({ sub: "g-3", email: "h@example.com" }), refresh_token: "r3" }));
+  const gs = (x, y) => runner.seatIdentities("agy", path.join(g, x)).some((i) => runner.seatIdentities("gemini", path.join(g, y)).includes(i));
+  assert.ok(gs("g1", "g2"));
+  assert.ok(!gs("g1", "g3"));
+  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).gemini, { open: 2, usable: 2 });
+});
+
+test("seat add codex: the same user already in ~/.moongate/accounts is a clean no-op; a Team teammate is added", async () => {
+  const home = tmp("dup-codex");
+  const team = "acct-team-123";
+  const mgDir = path.join(home, ".moongate", "accounts", "codex", "alice@example.com");
+  write(path.join(mgDir, "home", "auth.json"), codexAuth({ sub: "auth0|alice", email: "alice@example.com", account: team, refresh: "rt_alice_mg" }));
+  const signIn = (who) => async (bin, args, env) => {
+    write(path.join(env.CODEX_HOME, "auth.json"), codexAuth({ sub: "auth0|" + who, email: who + "@example.com", account: team, refresh: "rt_" + who + "_new" }));
+    return 0;
+  };
+  const find = (n) => "/fake/bin/" + n;
+  const dup = await runner.addSeat("codex", undefined, { home, run: signIn("alice"), find });
+  assert.deepEqual(dup.duplicate, { label: "alice@example.com", source: "~/.moongate/accounts" });
+  assert.ok(!fs.existsSync(dup.dir), "the new folder is removed");
+  assert.deepEqual(fs.readdirSync(path.join(home, ".neo-runner", "seats", "codex")), []);
+  assert.ok(fs.existsSync(path.join(mgDir, "home", "auth.json")), "Moongate's seat is untouched");
+  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).codex, { open: 1, usable: 1 });
+
+  const bob = await runner.addSeat("codex", undefined, { home, run: signIn("bob"), find });
+  assert.equal(bob.duplicate, undefined);
+  assert.equal(bob.label, "seat-1");
+  assert.ok(fs.existsSync(path.join(bob.dir, "auth.json")));
+  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).codex, { open: 2, usable: 2 });
+
+  // Alice again into neo-runner's own folder: a duplicate of Moongate's, never of bob.
+  const again = await runner.addSeat("codex", "alice-again", { home, run: signIn("alice"), find });
+  assert.equal(again.duplicate.label, "alice@example.com");
+  const bobAgain = await runner.addSeat("codex", "bob-again", { home, run: signIn("bob"), find });
+  assert.deepEqual(bobAgain.duplicate, { label: "seat-1", source: "~/.neo-runner/seats" });
+  assert.deepEqual(fs.readdirSync(path.join(home, ".neo-runner", "seats", "codex")), ["seat-1"]);
+});
+
+test("a duplicate Codex folder already on disk counts once, is listed as a duplicate, and never takes a second turn", () => {
+  const home = tmp("dup-disk");
+  const team = "acct-team-123";
+  const mg = path.join(home, ".moongate", "accounts", "codex");
+  const own = path.join(home, ".neo-runner", "seats", "codex");
+  write(path.join(mg, "alice@example.com", "home", "auth.json"), codexAuth({ sub: "auth0|alice", email: "alice@example.com", account: team, refresh: "rt_a1" }));
+  write(path.join(own, "seat-1", "auth.json"), codexAuth({ sub: "auth0|alice", email: "alice@example.com", account: team, refresh: "rt_a2" }));
+  write(path.join(own, "seat-2", "auth.json"), codexAuth({ sub: "auth0|bob", email: "bob@example.com", account: team, refresh: "rt_b" }));
+  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).codex, { open: 2, usable: 2 });
+  assert.deepEqual(runner.countSeatFolder("codex", own, Date.now()), { open: 2, usable: 2 });
+
+  const seats = runner.listSeats({ home, env: { PATH: "" } }).find((g) => g.cli === "codex").seats;
+  const s1 = seats.find((s) => s.label === "seat-1");
+  assert.equal(s1.usable, false);
+  assert.equal(s1.status, 'duplicate of "alice@example.com" (~/.moongate/accounts), not counted');
+  assert.equal(seats.find((s) => s.label === "alice@example.com").status, "open");
+  assert.equal(seats.find((s) => s.label === "seat-2").status, "open");
+
+  const state = freshPicks();
+  const picks = [1, 2, 3, 4].map((i) => runner.pickLocalSeat("codex", { home, state, session: "studio__p__" + i }).label);
+  assert.deepEqual(picks.slice(0, 2).sort(), ["alice@example.com", "seat-2"]);
+  assert.ok(!picks.includes("seat-1"), "the duplicate folder is never picked");
+
+  // Cooling written to either folder closes the account.
+  write(path.join(own, "seat-1", "state.json"), JSON.stringify({ until: Date.now() + 3600000 }));
+  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).codex, { open: 1, usable: 2 });
+  for (let i = 0; i < 3; i++) assert.equal(runner.pickLocalSeat("codex", { home, state: freshPicks() }).label, "seat-2");
+});
+
+test("seat add claude: the same token already held by another seat is a clean no-op, and the CLI exits 0", async () => {
+  const home = tmp("dup-claude");
+  const mg = path.join(home, ".moongate", "accounts", "claude", "me@example.com");
+  write(path.join(mg, "token"), FAKE_TOKEN + "\n");
+  const run = async (bin, args) => {
+    fs.appendFileSync(args[1], "Your token:\r\n" + FAKE_TOKEN + "\r\n\r\nStore this token\r\n");
+    return 0;
+  };
+  const r = await runner.addSeat("claude", "again", { home, run, find: (n) => "/fake/bin/" + n });
+  assert.deepEqual(r.duplicate, { label: "me@example.com", source: "~/.moongate/accounts" });
+  assert.ok(!fs.existsSync(path.join(home, ".neo-runner", "seats", "claude", "again")));
+  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).claude, { open: 1, usable: 1 });
+
+  // A copy already on disk is folded the same way in counts and picks.
+  write(path.join(home, ".neo-runner", "seats", "claude", "copy", "token"), FAKE_TOKEN);
+  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).claude, { open: 1, usable: 1 });
+  const state = freshPicks();
+  for (let i = 0; i < 3; i++) assert.equal(runner.pickLocalSeat("claude", { home, state, session: "studio__p__" + i }).label, "me@example.com");
+  const list = runner.seatListText({ home, env: { PATH: "" } });
+  assert.match(list, /copy\s+duplicate of "me@example\.com"/);
+  assert.ok(!list.includes("sk-ant"));
+});
+
+test("seat CLI prints the no-op line for a duplicate and exits 0", () => {
+  const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
+  const add = src.slice(src.indexOf('} else if (sub === "add")'), src.indexOf('} else if (sub === "remove"'));
+  assert.match(add, /if \(r\.duplicate\)/);
+  assert.ok(add.includes('"Already added as \\"" + r.duplicate.label + "\\" (" + r.duplicate.source + "); no duplicate seat created."'));
+  assert.ok(!/process\.exit\(/.test(add.slice(add.indexOf("if (r.duplicate)"))), "a duplicate is not an error exit");
 });

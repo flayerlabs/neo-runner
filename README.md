@@ -84,6 +84,16 @@ your terminal, so the browser opens on this Mac:
 
 If the sign-in is cancelled or fails, the seat folder is removed and nothing is counted.
 
+One account is one seat. If the account you sign in to already has a seat on this Mac, in either folder, `seat add`
+removes the new folder and says `Already added as "<label>"`; nothing is added and it exits 0. To tell accounts apart
+the runner reads each seat's login locally and keeps only a SHA-256 hash of it in memory: Codex by the user in the
+ChatGPT workspace (the `sub` or email in `auth.json`'s token, with its `account_id`, so teammates in one Team
+workspace stay separate seats), Claude by its token, `.credentials.json`, `.claude.json` account or Moongate's
+`identity.json` email, Gemini by its Google login. Two folders already holding the same account are counted once,
+picked as one seat, and `seat list` marks the later one `duplicate of "<label>"` (Moongate's folder wins), so you can
+remove it. Two separate `claude setup-token` runs on one account give different tokens and no email, so `seat add claude` only
+catches a duplicate when it is the same token; check `seat list` after adding a Claude account you may already have.
+
 `seat list` also shows the seats Moongate keeps in `~/.moongate/accounts`, and says when a provider has no seats
 but this Mac's own CLI login is there (Neo counts that as one seat). It never prints a token or a file's contents.
 `seat remove` only deletes inside `~/.neo-runner/seats`. For a seat in `~/.moongate/accounts` it prints the path and
