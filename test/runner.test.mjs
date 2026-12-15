@@ -512,3 +512,151 @@ test("README documents the seat commands and keeps updates manual", () => {
   const text = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
   for (const c of ["neo-runner seat add", "neo-runner seat list", "neo-runner seat remove", "never updates itself", "brew upgrade neo-runner"]) assert.ok(text.includes(c), c);
 });
+
+// ------------------------------------------------------------------ seat rotation (0.3.0)
+
+const freshPicks = () => ({ seq: 0, lastPicked: new Map(), bySession: new Map() });
+const tokenFor = (n) => "sk-ant-oat01-" + n.repeat(40);
+
+test("pickLocalSeat(claude) reads <seat>/token and spreads sessions across open seats, skipping closed ones", () => {
+  const home = tmp("pick-claude");
+  const own = path.join(home, ".neo-runner", "seats", "claude");
+  const mg = path.join(home, ".moongate", "accounts", "claude");
+  write(path.join(own, "a", "token"), tokenFor("a") + "\n");
+  write(path.join(own, "b", "token"), "  " + tokenFor("b") + "\n");
+  write(path.join(mg, "m", "token"), tokenFor("m"));
+  write(path.join(own, "cool", "token"), tokenFor("c"));
+  write(path.join(own, "cool", "state.json"), JSON.stringify({ until: Date.now() + 3600000 }));
+  write(path.join(mg, "broke", "token"), tokenFor("x"));
+  write(path.join(mg, "broke", "state.json"), JSON.stringify({ out: true }));
+  write(path.join(own, "keyed", "token"), tokenFor("k"));
+  write(path.join(own, "keyed", "key"), "sk-ant-api-SECRET");
+  write(path.join(own, "enc", "token.enc"), "x");
+  write(path.join(own, "default", "token"), tokenFor("d"));
+  const state = freshPicks();
+  const pick = (session) => runner.pickLocalSeat("claude", { home, state, session });
+  const first = [pick("studio__p__one"), pick("studio__p__two"), pick("studio__p__three")];
+  assert.deepEqual(first.map((s) => s.label).sort(), ["a", "b", "m"]);
+  for (const s of first) {
+    assert.deepEqual(Object.keys(s.env), ["CLAUDE_CODE_OAUTH_TOKEN"]);
+    assert.equal(s.env.CLAUDE_CODE_OAUTH_TOKEN, tokenFor(s.label));
+  }
+  // Every open seat has one session: the fourth goes to the seat picked longest ago.
+  assert.equal(pick("studio__p__four").label, first[0].label);
+  // A released session frees its seat, so the next pick takes the now least-loaded one.
+  runner.releaseLocalSeat("studio__p__two", state);
+  assert.equal(pick("studio__p__five").label, first[1].label);
+  // A dead session is pruned the same way; a respawn re-picks rather than stacking on its old seat.
+  runner.pruneLocalSeats(["studio__p__one", "studio__p__four", "studio__p__five"], state);
+  assert.equal(pick("studio__p__one").label, first[2].label);
+  // Without a session, picks still rotate by least recently used.
+  const bare = freshPicks();
+  const seq = [1, 2, 3, 4].map(() => runner.pickLocalSeat("claude", { home, state: bare }).label);
+  assert.equal(new Set(seq.slice(0, 3)).size, 3);
+  assert.equal(seq[3], seq[0]);
+});
+
+test("pickLocalSeat(codex) sets CODEX_HOME to where auth.json lives, in both seat roots", () => {
+  const a = tmp("pick-codex-a");
+  const direct = path.join(a, ".neo-runner", "seats", "codex", "work");
+  write(path.join(direct, "auth.json"), "{}");
+  assert.deepEqual(runner.pickLocalSeat("codex", { home: a, state: freshPicks() }), { label: "work", env: { CODEX_HOME: direct } });
+
+  const b = tmp("pick-codex-b");
+  const mg = path.join(b, ".moongate", "accounts", "codex", "play");
+  write(path.join(mg, "home", ".codex", "auth.json"), "{}");
+  assert.deepEqual(runner.pickLocalSeat("codex", { home: b, state: freshPicks() }), { label: "play", env: { CODEX_HOME: path.join(mg, "home", ".codex") } });
+
+  const c = tmp("pick-codex-c");
+  write(path.join(c, ".neo-runner", "seats", "codex", "empty", "auth.json"), "");
+  write(path.join(c, ".neo-runner", "seats", "codex", "out", "auth.json"), "{}");
+  write(path.join(c, ".neo-runner", "seats", "codex", "out", "state.json"), JSON.stringify({ out: true }));
+  assert.equal(runner.pickLocalSeat("codex", { home: c, state: freshPicks() }), null);
+});
+
+test("pickLocalSeat(agy) sets HOME to <seat>/home", () => {
+  const home = tmp("pick-agy");
+  const seat = path.join(home, ".neo-runner", "seats", "agy", "g1");
+  write(path.join(seat, "home", ".gemini", "oauth_creds.json"), "{}");
+  fs.mkdirSync(path.join(home, ".neo-runner", "seats", "agy", "nologin", "home"), { recursive: true });
+  assert.deepEqual(runner.pickLocalSeat("agy", { home, state: freshPicks() }), { label: "g1", env: { HOME: path.join(seat, "home") } });
+});
+
+test("pickLocalSeat returns null with no seats, and for CLIs that have none", () => {
+  const home = tmp("pick-none");
+  for (const c of ["claude", "codex", "agy"]) assert.equal(runner.pickLocalSeat(c, { home, state: freshPicks() }), null);
+  write(path.join(home, ".neo-runner", "seats", "claude", "a", "token"), tokenFor("a"));
+  for (const c of ["gemini", "zsh", "__proto__", "constructor"]) assert.equal(runner.pickLocalSeat(c, { home, state: freshPicks() }), null);
+  // A token with characters a token never has is not used.
+  const odd = tmp("pick-odd");
+  write(path.join(odd, ".neo-runner", "seats", "claude", "a", "token"), "sk-ant-oat01-'; rm -rf ~ #" + "x".repeat(20));
+  assert.equal(runner.pickLocalSeat("claude", { home: odd, state: freshPicks() }), null);
+});
+
+test("applySeatEnv sets and clears seat variables on a real tmux session, never through argv or an error", { skip: !fs.existsSync("/opt/homebrew/bin/tmux") && !fs.existsSync("/usr/local/bin/tmux") }, async () => {
+  const sock = "neo-runner-test-" + process.pid;
+  const name = "studio__seat-test__builder";
+  const dir = tmp("seat-env");
+  const argvSeen = [];
+  const run = async (args) => {
+    argvSeen.push(args.join(" "));
+    return execFileSync("tmux", ["-L", sock, ...args], { encoding: "utf8" });
+  };
+  const show = () => execFileSync("tmux", ["-L", sock, "show-environment", "-t", "=" + name], { encoding: "utf8" });
+  execFileSync("tmux", ["-L", sock, "new-session", "-d", "-s", name, "sleep 60"]);
+  try {
+    const token = tokenFor("z");
+    await runner.applySeatEnv(name, { CLAUDE_CODE_OAUTH_TOKEN: token }, { run, dir });
+    assert.match(show(), new RegExp("^CLAUDE_CODE_OAUTH_TOKEN=" + token + "$", "m"));
+    await runner.applySeatEnv(name, { HOME: "/tmp/seat home/x" }, { run, dir });
+    let env = show();
+    assert.ok(!env.includes(token), "the last seat's token must be unset");
+    assert.match(env, /^HOME=\/tmp\/seat home\/x$/m);
+    await runner.applySeatEnv(name, null, { run, dir });
+    env = show();
+    for (const k of runner.SEAT_ENV_KEYS) assert.ok(!new RegExp("^" + k + "=", "m").test(env), k + " must be unset");
+    assert.ok(argvSeen.every((a) => !a.includes(token)), "a seat token reached argv");
+    assert.deepEqual(fs.readdirSync(dir), [], "the tmux script is deleted");
+    // A failure never carries the token back (answerRpc sends error messages to Neo).
+    const boom = async () => {
+      throw new Error("Command failed: tmux set-environment CLAUDE_CODE_OAUTH_TOKEN " + token);
+    };
+    await assert.rejects(runner.applySeatEnv(name, { CLAUDE_CODE_OAUTH_TOKEN: token }, { run: boom, dir }), (err) => !err.message.includes(token));
+    await assert.rejects(runner.applySeatEnv(name, { HOME: "/tmp/it's" }, { run, dir }), runner.Refused);
+  } finally {
+    try {
+      execFileSync("tmux", ["-L", sock, "kill-server"]);
+    } catch {}
+  }
+});
+
+test("setupSession picks a seat for claude, codex and agy, applies it, and keeps Neo's env STUDIO_* only", () => {
+  const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
+  const body = src.slice(src.indexOf("async function setupSession"), src.indexOf("function settle("));
+  assert.match(body, /pickLocalSeat\(cli\.name, \{ session: name \}\)/);
+  assert.match(body, /await applySeatEnv\(name, seat \? seat\.env : null\)/);
+  assert.ok(body.indexOf("applySeatEnv") < body.indexOf("respawn-pane"), "the seat env is set before the pane starts");
+  assert.ok(!/console\.|seat\.label/.test(body), "setupSession must not log or return the seat");
+  assert.match(src, /async killSession\(p\) \{[\s\S]{0,200}?releaseLocalSeat\(p\.tmuxSessionName\)/);
+  for (const k of ["CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME", "HOME"]) assert.throws(() => runner.cleanSecretEnv({ [k]: "x" }), runner.Refused);
+  assert.throws(() => runner.sessionEnv({ sessionId: "s", productId: "p", productSlug: "x", role: "r", profile: { id: "claude" }, secretEnv: { CLAUDE_CODE_OAUTH_TOKEN: "x" } }, {}), runner.Refused);
+});
+
+test("a seat token never appears in metrics(), status or seat list, even after a pick", () => {
+  const home = tmp("pick-leak");
+  const token = tokenFor("q");
+  write(path.join(home, ".neo-runner", "seats", "claude", "seat-1", "token"), token + "\n");
+  write(path.join(home, ".neo-runner", "seats", "codex", "seat-1", "auth.json"), '{"tokens":{"access_token":"CODEXSECRET"}}');
+  const script =
+    "const r = await import(" + JSON.stringify(path.join(ROOT, "lib", "runner.mjs")) + ");" +
+    "const s = r.pickLocalSeat('claude', { session: 'studio__p__a' });" +
+    "if (!s || s.env.CLAUDE_CODE_OAUTH_TOKEN !== " + JSON.stringify(token) + ") throw new Error('no pick');" +
+    "r.pickLocalSeat('codex', { session: 'studio__p__b' });" +
+    "process.stdout.write(JSON.stringify(r.metrics()));";
+  const m = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", env: { ...process.env, HOME: home } });
+  assert.equal(m.status, 0, m.stderr);
+  const metrics = JSON.parse(m.stdout);
+  assert.deepEqual(metrics.seats.claude, { open: 1, usable: 1 });
+  const outputs = [m.stdout, m.stderr, cli(["status"], home).out, cli(["seat", "list"], home).out];
+  for (const o of outputs) for (const leak of [token, "sk-ant", "CODEXSECRET"]) assert.ok(!o.includes(leak), "leaked " + leak);
+});

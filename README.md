@@ -89,6 +89,13 @@ but this Mac's own CLI login is there (Neo counts that as one seat). It never pr
 `seat remove` only deletes inside `~/.neo-runner/seats`. For a seat in `~/.moongate/accounts` it prints the path and
 leaves it alone. Removing a seat does not sign the account out with the provider.
 
+When Neo starts an agent, the runner picks the seat itself: the open seat with the fewest live agents, then the
+one picked longest ago, so three agents started together use three seats. Claude gets the seat's `token` as
+`CLAUDE_CODE_OAUTH_TOKEN`, Codex gets `CODEX_HOME` set to the folder holding its `auth.json`, and agy gets `HOME`
+set to `<seat>/home`. Seats cooling or out of credits in their `state.json` are skipped. With no open seat the
+agent uses this Mac's own CLI login. Neo never learns which seat an agent is on, and the token is never written to
+a log or a command line.
+
 Nothing about seats is sent to Neo except two numbers per provider in the heartbeat: how many seats are usable and
 how many are open now. A new seat is in that count within 30 seconds. No token, email or label leaves this Mac.
 
