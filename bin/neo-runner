@@ -1,0 +1,8 @@
+#!/usr/bin/env node
+// neo-runner command line. All the logic lives in ../lib/runner.mjs.
+import("../lib/runner.mjs")
+  .then((m) => m.main(process.argv.slice(2)))
+  .catch((err) => {
+    console.error("neo-runner: " + (err && err.message ? err.message : err));
+    process.exit(1);
+  });

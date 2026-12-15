@@ -1,0 +1,28 @@
+{
+  "name": "@flayerlabs/neo-runner",
+  "version": "0.2.0",
+  "description": "Connect your Mac to Neo so your AI crew runs locally on your own hardware",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "bin": {
+    "neo-runner": "./bin/neo-runner"
+  },
+  "files": [
+    "bin/",
+    "lib/"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "os": [
+    "darwin"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/flayerlabs/neo-runner.git"
+  }
+}
