@@ -281,13 +281,24 @@ function pairedNeoBase() {
   const fs = get("node:fs");
   const nodePath = get("node:path");
   const os = get("node:os");
-  // The same ~/.neo-runner the runner reads (HOME, as os.homedir() reads it).
-  let config;
-  try {
-    config = JSON.parse(fs.readFileSync(nodePath.join(os.homedir(), ".neo-runner", "config.json"), "utf8"));
-  } catch {
-    return null;
+  // HOME first, then the OS user's real home: a rotated seat (agy, Gemini) runs with its own HOME.
+  const realHome = (() => {
+    try {
+      return os.userInfo().homedir;
+    } catch {
+      return "";
+    }
+  })();
+  let config = null;
+  for (const home of [...new Set([os.homedir(), realHome].filter(Boolean))]) {
+    try {
+      config = JSON.parse(fs.readFileSync(nodePath.join(home, ".neo-runner", "config.json"), "utf8"));
+    } catch {
+      continue;
+    }
+    break;
   }
+  if (!config) return null;
   const b = config && typeof config.base === "string" ? config.base.trim() : "";
   return /^https?:\/\/[^\s]+$/i.test(b) ? b.replace(/\/+$/, "") : null;
 }

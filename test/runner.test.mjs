@@ -744,6 +744,10 @@ function runTeamCli(name, args, env) {
   });
 }
 
+/** NODE_OPTIONS that make os.userInfo().homedir report home in a CLI child, so a test never reads this Mac's own. */
+const realHomeIs = (home) =>
+  "--import=data:text/javascript," + encodeURIComponent(`import os from "node:os"; const u = os.userInfo; os.userInfo = (o) => ({ ...u(o), homedir: ${JSON.stringify(home)} });`);
+
 test("studio-team and studio-whip use config.base when STUDIO_DAEMON_URL is unset or loopback, and only then", async () => {
   const hits = [];
   const server = http.createServer((req, res) => {
@@ -781,8 +785,14 @@ test("studio-team and studio-whip use config.base when STUDIO_DAEMON_URL is unse
     assert.equal(pub.code, 5);
     assert.match(pub.err, /neo\.invalid/);
 
-    // No paired config: a loopback URL is left alone.
-    const bare = await runTeamCli("studio-team", ["ps"], { ...base, HOME: tmp("cli-bare"), STUDIO_DAEMON_URL: dead });
+    // A rotated seat runs with its own HOME: the CLIs still find the OS user's real ~/.neo-runner.
+    const seat = await runTeamCli("studio-whip", ["status", "--json"], { ...base, HOME: tmp("cli-seat"), NODE_OPTIONS: realHomeIs(home), STUDIO_DAEMON_URL: dead });
+    assert.equal(seat.code, 0, seat.err);
+    assert.deepEqual(JSON.parse(seat.out).sessions, []);
+
+    // No paired config in either home: a loopback URL is left alone.
+    const nowhere = tmp("cli-bare");
+    const bare = await runTeamCli("studio-team", ["ps"], { ...base, HOME: nowhere, NODE_OPTIONS: realHomeIs(nowhere), STUDIO_DAEMON_URL: dead });
     assert.equal(bare.code, 5);
     assert.match(bare.err, /127\.0\.0\.1:9/);
   } finally {
@@ -977,8 +987,11 @@ test("ensureClaudeHook writes Neo's three hooks into settings.local.json and kee
   assert.match(cmd("Stop"), /\$STUDIO_SESSION_ID/);
   // Authenticated with the runner token, read when the hook runs: no token is ever written into the file.
   for (const e of ["UserPromptSubmit", "Stop", "Notification"]) {
-    assert.match(cmd(e), /TOK="\$\(cat "\$HOME\/\.neo-runner\/token" 2>\/dev\/null \|\| printf '%s' "\$STUDIO_SESSION_TOKEN"\)"/);
-    assert.match(cmd(e), /-H "Authorization: Bearer \$TOK"/);
+    // $HOME first, then the runner user's real home (a rotated seat sets its own HOME), then the session token.
+    assert.match(cmd(e), /TOK="\$\(cat "\$HOME\/\.neo-runner\/token" 2>\/dev\/null \|\| cat '[^']+'\/\.neo-runner\/token 2>\/dev\/null \|\| printf '%s' "\$STUDIO_SESSION_TOKEN"\)"/);
+    assert.ok(cmd(e).includes(`cat '${os.userInfo().homedir}'/.neo-runner/token`));
+    assert.match(cmd(e), /printf 'Authorization: Bearer %s\\n' "\$TOK" \| curl .* -H @- /);
+    assert.doesNotMatch(cmd(e), /Bearer \$TOK/);
   }
   assert.deepEqual(settings, { hooks: runner.neoClaudeHooks() });
   assert.match(fs.readFileSync(path.join(wt, ".git", "info", "exclude"), "utf8"), /^\/\.claude\/settings\.local\.json$/m);
@@ -1028,7 +1041,10 @@ test("ensureClaudeHook upgrades an unauthenticated legacy hook in place, never d
   for (const e of ["UserPromptSubmit", "Stop", "Notification"]) {
     const cmd = s.hooks[e].flatMap((x) => x.hooks).find((h) => h.command.includes(runner.HOOK_ENDPOINT)).command;
     assert.equal(cmd, want[e][0].hooks[0].command);
-    assert.match(cmd, /-H "Authorization: Bearer \$TOK"/);
+    // The token goes to curl on stdin, never in argv where ps shows it.
+    assert.match(cmd, /printf 'Authorization: Bearer %s\\n' "\$TOK" \| curl /);
+    assert.match(cmd, / -H @- /);
+    assert.doesNotMatch(cmd, /Bearer \$TOK/);
     // A migrated worktree whose STUDIO_DAEMON_URL is still loopback posts to Neo's public URL.
     assert.match(cmd, /case "\$U" in ''\|http:\/\/127\.0\.0\.1\*\|http:\/\/localhost\*\) U='https:\/\/neo\.w4digital\.com';; esac/);
     assert.match(cmd, /"\$U\/api\/hooks\/agent-event"/);
@@ -1039,6 +1055,50 @@ test("ensureClaudeHook upgrades an unauthenticated legacy hook in place, never d
   assert.equal(fs.readFileSync(file, "utf8"), before);
   // A base URL that is not a plain origin is never baked into the shell command.
   assert.equal(runner.neoClaudeHooks({ baseUrl: "https://x'; rm -rf ~; '" }).Stop[0].hooks[0].command, runner.neoClaudeHooks().Stop[0].hooks[0].command);
+});
+
+test("the hook authenticates from a rotated seat with its own HOME, from the runner user's real ~/.neo-runner/token", async () => {
+  const real = tmp("hook-real-home");
+  write(path.join(real, ".neo-runner", "token"), "runner-tok-123\n");
+  const u = os.userInfo;
+  os.userInfo = (o) => ({ ...u(o), homedir: real });
+  let cmd;
+  try {
+    cmd = runner.neoClaudeHooks().Stop[0].hooks[0].command;
+    // A real home that is not a plain path is never baked into the shell command.
+    os.userInfo = (o) => ({ ...u(o), homedir: "/Users/o'neil; rm -rf ~" });
+    assert.doesNotMatch(runner.neoClaudeHooks().Stop[0].hooks[0].command, /o'neil/);
+  } finally {
+    os.userInfo = u;
+  }
+  const got = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      got.push({ auth: req.headers.authorization, body });
+      res.end("{}");
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const env = { PATH: process.env.PATH, HOME: tmp("hook-seat-home"), STUDIO_SESSION_ID: "s1", STUDIO_DAEMON_URL: "http://127.0.0.1:" + server.address().port };
+    await new Promise((r) => execFile("/bin/sh", ["-c", cmd], { env }, r));
+    // No token anywhere: the session token is the last resort.
+    os.userInfo = (o) => ({ ...u(o), homedir: tmp("hook-no-token") });
+    try {
+      cmd = runner.neoClaudeHooks().Stop[0].hooks[0].command;
+    } finally {
+      os.userInfo = u;
+    }
+    await new Promise((r) => execFile("/bin/sh", ["-c", cmd], { env: { ...env, STUDIO_SESSION_TOKEN: "sess-tok" } }, r));
+  } finally {
+    server.close();
+  }
+  assert.deepEqual(got, [
+    { auth: "Bearer runner-tok-123", body: '{"sessionId":"s1","event":"idle"}' },
+    { auth: "Bearer sess-tok", body: '{"sessionId":"s1","event":"idle"}' },
+  ]);
 });
 
 test("ensureClaudeHook leaves alone a committed settings.json that wires them, a tracked or broken local file", () => {
