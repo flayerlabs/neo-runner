@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.4");
+  assert.equal(runner.VERSION, "0.4.5");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.4");
+    assert.equal(r.out.trim(), "neo-runner 0.4.5");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.4/);
+  assert.match(r.out, /neo-runner 0\.4\.5/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -217,16 +217,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.4 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.5 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.4"/);
-  assert.match(text, /version "0\.4\.4"/);
+  assert.match(text, /tag: "v0\.4\.5"/);
+  assert.match(text, /version "0\.4\.5"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.4", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.5", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -2042,4 +2042,228 @@ test("studio-team review uploads smallest first and a 400 names the file and Neo
   assert.match(r.err, /uploading big\.mp4 to Neo answered HTTP 400/);
   assert.ok(r.calls.at(-1).url.endsWith("/api/lead/deliverables"));
   assert.ok(!r.err.includes("rt_SECRET_TOKEN") && !r.out.includes("rt_SECRET_TOKEN"));
+});
+
+// ------------------------------------------------------------------ 0.4.5: ephemeral worker worktrees and studio-team workers
+
+test("isEphemeralWorkerRole: only <parent>-w-<name>, never a standing role", () => {
+  for (const r of ["engine-w-dead-air", "fe-w-hud", "be-w-1", "qa-w-smoke"]) assert.equal(runner.isEphemeralWorkerRole(r), true, r);
+  for (const r of ["lead", "ned", "whip", "engine", "qa", "fe", "be", "lead-w-x", "ned-w-x", "whip-w-x", "engine-w-", "w-x", "-w-x", "engine/w-x", "../engine-w-x", "", null]) {
+    assert.equal(runner.isEphemeralWorkerRole(r), false, String(r));
+  }
+});
+
+const GIT_ID = { ...NO_GLOBAL_GIT, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
+
+/** A HOME with ~/.neo-runner/config.json mapping "space" to a git repo with one commit. */
+function workerHome() {
+  const home = tmp("worker-home");
+  const repo = path.join(home, "Development", "space");
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main", repo], { env: GIT_ID });
+  write(path.join(repo, "README.md"), "# space\n");
+  execFileSync("git", ["-C", repo, "add", "."], { env: GIT_ID });
+  execFileSync("git", ["-C", repo, "commit", "-q", "-m", "init"], { env: GIT_ID });
+  write(path.join(home, ".neo-runner", "config.json"), JSON.stringify({ base: "https://neo.example", workspaceMap: { space: repo } }));
+  return { home, repo, root: path.join(home, "NeoWorkspaces") };
+}
+
+/** Run a script against lib/runner.mjs with its own HOME and a tmux socket nowhere near the real one. */
+function runWithHome(home, body) {
+  const script = "const r = await import(" + JSON.stringify(path.join(ROOT, "lib", "runner.mjs")) + ");\n" + body;
+  const tmuxDir = tmp("worker-tmux");
+  const m = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    encoding: "utf8",
+    env: { ...GIT_ID, HOME: home, TMUX_TMPDIR: tmuxDir, TMUX_SOCKET: path.join(tmuxDir, "none") },
+  });
+  assert.equal(m.status, 0, m.stderr);
+  return JSON.parse(m.stdout);
+}
+
+test("killSession with removeWorktree removes an ephemeral worker's worktree and merged branch, idempotently", { skip: spawnSync("git", ["--version"]).status !== 0 }, () => {
+  const { home, repo, root } = workerHome();
+  const out = runWithHome(
+    home,
+    `const config = r.readConfig();
+const wt = r.workspaceFor("space", "engine-w-dead-air", config);
+const kill = (role, extra = {}) => r.handlers.killSession({ tmuxSessionName: "studio__space__" + role, removeWorktree: true, slug: "space", role, ...extra });
+const first = await kill("engine-w-dead-air");
+const again = await kill("engine-w-dead-air");
+process.stdout.write(JSON.stringify({ wt, first, again }));`
+  );
+  const target = path.join(root, "space", "engine-w-dead-air");
+  assert.equal(out.wt, target);
+  assert.equal(out.first.killed, true);
+  assert.equal(out.first.worktree.removed, true);
+  assert.equal(out.first.worktree.branchDeleted, true);
+  assert.equal(out.again.worktree.removed, false, "a folder already gone is fine");
+  assert.ok(!out.again.worktree.refused);
+  assert.ok(!fs.existsSync(target));
+  assert.ok(fs.existsSync(path.join(repo, "README.md")), "the mapped repo is untouched");
+  assert.ok(!bareGit(repo, ["worktree", "list"]).includes("engine-w-dead-air"));
+  assert.equal(bareGit(repo, ["branch", "--list", "agent/engine-w-dead-air"]).trim(), "");
+});
+
+test("killSession with removeWorktree keeps a worker branch with unmerged commits (branch -d, never -D)", { skip: spawnSync("git", ["--version"]).status !== 0 }, () => {
+  const { home, repo } = workerHome();
+  const out = runWithHome(
+    home,
+    `const wt = r.workspaceFor("space", "fe-w-hud", r.readConfig());
+const { execFileSync } = await import("node:child_process");
+const fs = await import("node:fs");
+fs.writeFileSync(wt + "/hud.js", "x");
+execFileSync("git", ["-C", wt, "add", "."]);
+execFileSync("git", ["-C", wt, "commit", "-q", "-m", "hud"]);
+const res = await r.handlers.killSession({ tmuxSessionName: "studio__space__fe-w-hud", removeWorktree: true, slug: "space", role: "fe-w-hud" });
+process.stdout.write(JSON.stringify({ wt, res }));`
+  );
+  assert.equal(out.res.worktree.removed, true);
+  assert.equal(out.res.worktree.branchDeleted, false);
+  assert.ok(!fs.existsSync(out.wt));
+  assert.match(bareGit(repo, ["branch", "--list", "agent/fe-w-hud"]), /agent\/fe-w-hud/);
+});
+
+test("killSession refuses to remove lead, engine or a traversal, and never fails the kill", { skip: spawnSync("git", ["--version"]).status !== 0 }, () => {
+  const { home, repo, root } = workerHome();
+  const out = runWithHome(
+    home,
+    `const config = r.readConfig();
+r.workspaceFor("space", "lead", config);
+r.workspaceFor("space", "engine", config);
+const res = {};
+for (const [slug, role] of [["space", "lead"], ["space", "engine"], ["space", "../space"], ["..", "engine-w-x"], ["space", "engine-w-x/../../lead"]]) {
+  res[slug + "|" + role] = await r.handlers.killSession({ tmuxSessionName: "studio__space__engine-w-x", removeWorktree: true, slug, role });
+}
+res.plain = await r.handlers.killSession({ tmuxSessionName: "studio__space__engine", slug: "space", role: "engine" });
+process.stdout.write(JSON.stringify(res));`
+  );
+  for (const [k, v] of Object.entries(out)) {
+    if (k === "plain") continue;
+    assert.equal(v.killed, true, k);
+    assert.equal(v.worktree.removed, false, k);
+    assert.match(v.worktree.refused, /refused/, k);
+  }
+  assert.equal(out.plain, true, "without removeWorktree killSession is unchanged");
+  for (const role of ["lead", "engine"]) assert.ok(fs.existsSync(path.join(root, "space", role, "README.md")), role + " kept");
+  assert.match(bareGit(repo, ["worktree", "list"]), /space\/lead/);
+});
+
+test("removeWorkerWorktree refuses a worker folder that is a symlink out of <root>/<slug>/ or onto the mapped repo", () => {
+  const root = tmp("worker-root");
+  const outside = tmp("worker-outside");
+  write(path.join(outside, "keep.txt"), "keep");
+  const repo = gitRepo("worker-mapped");
+  write(path.join(repo, "keep.txt"), "keep");
+  fs.mkdirSync(path.join(root, "space"), { recursive: true });
+  fs.symlinkSync(outside, path.join(root, "space", "engine-w-evil"));
+  fs.symlinkSync(repo, path.join(root, "space", "engine-w-repo"));
+  const config = { workspaceMap: { space: repo } };
+  const calls = [];
+  const git = (args) => calls.push(args);
+  assert.throws(() => runner.removeWorkerWorktree("space", "engine-w-evil", config, { root, git }), /escapes/);
+  assert.throws(() => runner.removeWorkerWorktree("space", "engine-w-repo", config, { root, git }), /escapes|mapped repo/);
+  assert.throws(() => runner.removeWorkerWorktree("space", "engine", config, { root, git }), /not an ephemeral worker/);
+  assert.equal(calls.length, 0, "no git command runs for a refused folder");
+  assert.ok(fs.existsSync(path.join(outside, "keep.txt")));
+  assert.ok(fs.existsSync(path.join(repo, "keep.txt")));
+  // A plain leftover folder (no git worktree) is removed, and git worktree prune + branch -d still run.
+  write(path.join(root, "space", "be-w-old", "x.txt"), "x");
+  const r = runner.removeWorkerWorktree("space", "be-w-old", config, { root, git });
+  assert.equal(r.removed, true);
+  assert.ok(!fs.existsSync(path.join(root, "space", "be-w-old")));
+  assert.deepEqual(calls.map((c) => c.slice(2).join(" ")), ["worktree remove --force " + path.join(root, "space", "be-w-old"), "worktree prune", "branch -d agent/be-w-old"]);
+});
+
+/** Run bin/studio-team against a stand-in fetch that records each call and answers with `reply`. */
+function runWorkerCli(args, { env = {}, reply = {}, status = 200, input } = {}) {
+  const dir = tmp("worker-fetch");
+  const log = path.join(dir, "calls.jsonl");
+  const preload = path.join(dir, "fetch.mjs");
+  fs.writeFileSync(
+    preload,
+    `import fs from "node:fs";
+globalThis.fetch = async (url, init = {}) => {
+  fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ url: String(url), method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null }) + "\\n");
+  return new Response(${JSON.stringify(JSON.stringify(reply))}, { status: ${status}, headers: { "content-type": "application/json" } });
+};
+`
+  );
+  const r = spawnSync(process.execPath, ["--import", preload, STUDIO_TEAM, ...args], {
+    encoding: "utf8",
+    input,
+    env: { PATH: process.env.PATH, HOME: tmp("worker-cli-home"), STUDIO_DAEMON_URL: "https://neo.example", STUDIO_PRODUCT_ID: "prd_1", STUDIO_LEAD_TOKEN: "lead_TOKEN", ...env },
+  });
+  const calls = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+  return { code: r.status, out: r.stdout, err: r.stderr, calls };
+}
+
+test("studio-team workers lists active, queued and handed_to_qa workers in a table", () => {
+  const reply = {
+    workers: [
+      { id: "wrk_a1", label: "Dead air fix", status: "active", branch: "agent/engine-w-dead-air", modelProfile: "claude-opus" },
+      { id: "wrk_b2", label: "HUD polish", status: "queued", branch: "agent/fe-w-hud", modelProfile: "codex" },
+      { id: "wrk_c3", label: "Smoke", status: "handed_to_qa", branch: "agent/qa-w-smoke", model: "sonnet" },
+      { id: "wrk_d4", label: "Old", status: "merged", branch: "agent/engine-w-old", modelProfile: "x" },
+    ],
+  };
+  const r = runWorkerCli(["workers"], { reply });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls.length, 1);
+  assert.equal(r.calls[0].url, "https://neo.example/api/products/prd_1/workers");
+  assert.equal(r.calls[0].method, "GET");
+  assert.equal(r.calls[0].headers["x-studio-lead-token"], "lead_TOKEN");
+  const lines = r.out.trim().split("\n");
+  assert.match(lines[0], /^ID\s+LABEL\s+STATUS\s+BRANCH\s+MODEL$/);
+  assert.equal(lines.length, 4);
+  assert.match(lines[1], /^wrk_a1\s+Dead air fix\s+active\s+agent\/engine-w-dead-air\s+claude-opus$/);
+  assert.match(lines[2], /^wrk_b2\s+HUD polish\s+queued\s+agent\/fe-w-hud\s+codex$/);
+  assert.match(lines[3], /^wrk_c3\s+Smoke\s+handed_to_qa\s+agent\/qa-w-smoke\s+sonnet$/);
+  assert.ok(!r.out.includes("wrk_d4"));
+  // With only a session token it authenticates as the session; without a product id it stops before any call.
+  const s = runWorkerCli(["workers"], { reply: { workers: [] }, env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" } });
+  assert.equal(s.code, 0, s.err);
+  assert.equal(s.calls[0].headers["x-studio-session-token"], "sess_TOKEN");
+  assert.ok(!("x-studio-lead-token" in s.calls[0].headers));
+  assert.match(s.out, /no active workers/);
+  const n = runWorkerCli(["workers"], { env: { STUDIO_PRODUCT_ID: "" } });
+  assert.equal(n.code, 2);
+  assert.equal(n.calls.length, 0);
+});
+
+test("studio-team worker-spawn posts label, parent, model and brief (args or --stdin) and prints the id and status", () => {
+  const reply = { worker: { id: "wrk_new", status: "queued", label: "Dead air fix", branch: "agent/engine-w-dead-air" } };
+  const r = runWorkerCli(["worker-spawn", "--label", "Dead air fix", "--parent", "engine", "--model", "claude-opus", "Fix the", "dead air"], { reply });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls[0].url, "https://neo.example/api/products/prd_1/workers");
+  assert.equal(r.calls[0].method, "POST");
+  assert.deepEqual(r.calls[0].body, { label: "Dead air fix", brief: "Fix the dead air", parentRole: "engine", modelProfile: "claude-opus" });
+  assert.equal(r.out.trim(), "worker wrk_new queued on agent/engine-w-dead-air: Dead air fix");
+  const s = runWorkerCli(["worker-spawn", "--label", "HUD", "--stdin"], { reply: { worker: { id: "wrk_2", status: "active" } }, input: "line `one`\n$two\n" });
+  assert.equal(s.code, 0, s.err);
+  assert.deepEqual(s.calls[0].body, { label: "HUD", brief: "line `one`\n$two" });
+  assert.equal(s.out.trim(), "worker wrk_2 active: HUD");
+  const noLabel = runWorkerCli(["worker-spawn", "brief"]);
+  assert.equal(noLabel.code, 2);
+  assert.equal(noLabel.calls.length, 0);
+});
+
+test("studio-team worker-done hands to QA by default, --merged/--clean mark merged with worktree cleanup", () => {
+  const qa = runWorkerCli(["worker-done", "wrk_a1", "--summary", "dead air gone"], { reply: { worker: { id: "wrk_a1", status: "handed_to_qa" } } });
+  assert.equal(qa.code, 0, qa.err);
+  assert.equal(qa.calls[0].url, "https://neo.example/api/products/prd_1/workers/wrk_a1/complete");
+  assert.equal(qa.calls[0].method, "POST");
+  assert.deepEqual(qa.calls[0].body, { status: "handed_to_qa", summary: "dead air gone" });
+  assert.equal(qa.out.trim(), "worker wrk_a1 handed to QA (handed_to_qa)");
+  for (const flag of ["--merged", "--clean"]) {
+    const m = runWorkerCli(["worker-done", "wrk_a1", flag], { reply: { worker: { id: "wrk_a1", status: "merged" } } });
+    assert.equal(m.code, 0, m.err);
+    assert.deepEqual(m.calls[0].body, { status: "merged", removeWorktree: true });
+    assert.equal(m.out.trim(), "worker wrk_a1 merged; its worktree is being removed");
+  }
+  const missing = runWorkerCli(["worker-done"]);
+  assert.equal(missing.code, 2);
+  assert.equal(missing.calls.length, 0);
+  const notFound = runWorkerCli(["worker-done", "wrk_zz"], { status: 404, reply: { error: "no such worker" } });
+  assert.equal(notFound.code, 6);
+  assert.match(notFound.err, /no such worker/);
 });
