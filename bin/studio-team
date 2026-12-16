@@ -339,7 +339,9 @@ function pairedNeoBase() {
 // A card posted straight to a remote Neo names files in this worktree that Neo cannot read. Each one goes up first,
 // exactly as neo-runner sends them (POST <base>/api/runners/me/sync-asset, runner token), so the card never shows
 // broken images. Plain relative paths inside the worktree only, regular files (a symlink never leads out), allowed
-// kinds, 15 MB at most. A failed upload is a warning on stderr, never silent, and never holds the card back.
+// kinds, 15 MB at most. A 5xx, 400/408/413/429 or network error is retried twice with a short pause. A file that
+// still failed is named in a warning on stderr before the card goes (the card is never held back), and recorded in
+// .studio/review-media.json so neo-runner's background sync keeps trying it, wherever in the worktree it lives.
 
 const ASSET_MAX_BYTES = 15 * 1024 * 1024;
 const ASSET_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm", ".md", ".txt", ".pen"];
@@ -347,7 +349,13 @@ const ASSET_MAX_COUNT = 60;
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,80}$/;
 const ROLE_RE = /^[a-z0-9][a-z0-9_-]{0,40}$/;
 
-const ASSET_RETRY_STATUS = new Set([400, 413, 502]);
+const ASSET_RETRY_STATUS = new Set([400, 408, 413, 429, 500, 502, 503, 504]);
+const ASSET_RETRY_PAUSES_MS = [300, 900]; // two retries after the first try
+const REVIEW_MEDIA = ".studio/review-media.json";
+const REVIEW_MEDIA_MAX = 60;
+// Never sent, whatever the extension (same rule as neo-runner).
+const SECRET_SEGMENT = /^(\.env(\..*)?|\.ssh|\.aws|\.gnupg|\.neo-runner|\.npmrc|\.netrc)$/i;
+const SECRET_NAME = /secret|credential|password|private[-_.]?key/i;
 const ASSET_HOST_DOWN = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH"]);
 
 /** The short reason Neo gave ({ error } or plain text), at most 160 chars, one line, never the token. */
@@ -378,7 +386,7 @@ function safeAssetPath(raw) {
   if (p.startsWith("/") || p.startsWith("~")) return null;
   while (p.startsWith("./")) p = p.slice(2);
   const parts = p.split("/");
-  if (parts.some((s) => s === "" || s === "." || s === ".." || s === ".git")) return null;
+  if (parts.some((s) => s === "" || s === "." || s === ".." || s === ".git" || SECRET_SEGMENT.test(s) || SECRET_NAME.test(s))) return null;
   const dot = p.lastIndexOf(".");
   if (dot < 0 || !ASSET_EXTENSIONS.includes(p.slice(dot).toLowerCase())) return null;
   return p;
@@ -464,6 +472,37 @@ function assetOwner(fs, nodePath, config, home, root) {
 }
 
 /**
+ * Keep .studio/review-media.json in step with this upload: paths that went up are dropped, paths that did not are
+ * added (newest first, at most REVIEW_MEDIA_MAX), so neo-runner's background sync uploads them later. Only inside a
+ * git worktree; the file is removed when nothing is left. Never throws.
+ */
+function recordPendingMedia(fs, nodePath, root, sentPaths, pendingPaths) {
+  try {
+    if (!fs.existsSync(nodePath.join(root, ".git"))) return;
+    const file = nodePath.join(root, REVIEW_MEDIA);
+    let prev = [];
+    try {
+      const st = fs.lstatSync(file);
+      if (st.isFile()) {
+        const j = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (j && Array.isArray(j.paths)) prev = j.paths.filter((p) => typeof p === "string");
+      }
+    } catch {}
+    const paths = [...new Set([...pendingPaths, ...prev.filter((p) => !sentPaths.includes(p))])].slice(0, REVIEW_MEDIA_MAX);
+    if (!paths.length) {
+      if (prev.length) fs.rmSync(file, { force: true });
+      return;
+    }
+    const dir = nodePath.dirname(file);
+    if (fs.existsSync(dir) && !fs.lstatSync(dir).isDirectory()) return; // never through a symlinked .studio
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpFile = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify({ updatedAt: new Date().toISOString(), paths }, null, 2) + "\n");
+    fs.renameSync(tmpFile, file);
+  } catch {}
+}
+
+/**
  * Upload every local file a review body names to the paired remote Neo, before the card is posted. Does nothing
  * with no pairing, no runner token, or a loopback Neo (a local daemon reads the worktree itself). Never throws, never
  * prints the token. Returns { sent, failed, skipped }.
@@ -487,6 +526,7 @@ async function uploadReviewAssets(body) {
   if (!owner) {
     warn(`could not tell which product this folder belongs to, so ${rels.length} review file(s) were not uploaded; the card may show broken media. Set STUDIO_PRODUCT_SLUG or run this inside the product's worktree.`);
     result.skipped = rels.length;
+    recordPendingMedia(fs, nodePath, root, [], rels.slice(0, REVIEW_MEDIA_MAX));
     return result;
   }
   const queue = [];
@@ -524,9 +564,12 @@ async function uploadReviewAssets(body) {
   queue.sort((a, b) => a.size - b.size);
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   let hostDown = null;
+  const sentPaths = [];
+  const failedPaths = [];
   for (const { rel, file } of queue) {
     if (hostDown) {
       result.failed++;
+      failedPaths.push(rel);
       continue;
     }
     let buf;
@@ -535,14 +578,15 @@ async function uploadReviewAssets(body) {
     } catch (err) {
       warn(`could not read ${rel} (${err.code || err.message}).`);
       result.failed++;
+      failedPaths.push(rel);
       continue;
     }
     const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
     const payload = JSON.stringify({ slug: owner.slug, role: owner.role, path: rel, sha256, contentBase64: buf.toString("base64") });
     let outcome = null;
-    // One clean retry after a short pause for a stream reset or a 400/413/502, then on to the rest.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt) await pause(300);
+    // Two retries with a short, growing pause for a network error or a 400/408/413/429/5xx, then on to the rest.
+    for (let attempt = 0; attempt <= ASSET_RETRY_PAUSES_MS.length; attempt++) {
+      if (attempt) await pause(ASSET_RETRY_PAUSES_MS[attempt - 1]);
       try {
         const res = await fetch(`${base}/api/runners/me/sync-asset`, {
           method: "POST",
@@ -559,24 +603,31 @@ async function uploadReviewAssets(body) {
       } catch (err) {
         const code = String((err && err.cause && err.cause.code) || (err && err.code) || (err && err.name) || "network error");
         outcome = { net: code };
-        if (ASSET_HOST_DOWN.has(code)) {
-          hostDown = code;
-          break;
-        }
       }
     }
     if (outcome && outcome.ok) {
       result.sent++;
+      sentPaths.push(rel);
       continue;
     }
+    // Still unreachable after the retries: every other file would fail the same way.
+    if (outcome && outcome.net && ASSET_HOST_DOWN.has(outcome.net)) hostDown = outcome.net;
     result.failed++;
+    failedPaths.push(rel);
     if (outcome && outcome.status) {
-      warn(`uploading ${rel} to Neo answered HTTP ${outcome.status}${outcome.error ? `: ${outcome.error}` : ""}; the card may show it as missing (neo-runner retries files under .studio/deliverables).`);
-    } else {
-      warn(`could not upload ${rel} to Neo (${outcome ? outcome.net : "network error"}).`);
+      warn(`uploading ${rel} to Neo answered HTTP ${outcome.status}${outcome.error ? `: ${outcome.error}` : ""} after ${ASSET_RETRY_PAUSES_MS.length + 1} tries.`);
+    } else if (!hostDown) {
+      warn(`could not upload ${rel} to Neo after ${ASSET_RETRY_PAUSES_MS.length + 1} tries (${outcome ? outcome.net : "network error"}).`);
     }
   }
   if (hostDown) warn(`Neo could not be reached (${hostDown}), so the remaining review files were not uploaded.`);
+  recordPendingMedia(fs, nodePath, root, sentPaths, failedPaths);
+  if (failedPaths.length) {
+    warn(
+      `${failedPaths.length} of ${queue.length} review file(s) did not reach Neo: ${failedPaths.join(", ")}. ` +
+        `The card is posted anyway and may show them as missing until neo-runner's background sync uploads them (listed in ${REVIEW_MEDIA}).`
+    );
+  }
   if (rels.length > ASSET_MAX_COUNT) {
     warn(`only the first ${ASSET_MAX_COUNT} of ${rels.length} review files were uploaded.`);
     result.skipped += rels.length - ASSET_MAX_COUNT;

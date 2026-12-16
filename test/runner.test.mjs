@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.6");
+  assert.equal(runner.VERSION, "0.4.7");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.6");
+    assert.equal(r.out.trim(), "neo-runner 0.4.7");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.6/);
+  assert.match(r.out, /neo-runner 0\.4\.7/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -217,16 +217,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.6 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.7 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.6"/);
-  assert.match(text, /version "0\.4\.6"/);
+  assert.match(text, /tag: "v0\.4\.7"/);
+  assert.match(text, /version "0\.4\.7"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.6", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.7", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -1634,15 +1634,22 @@ const STUDIO_TEAM = path.join(ROOT, "bin", "studio-team");
  * Run bin/studio-team with a stand-in fetch (preloaded with --import) that records every call to a file and answers
  * sync-asset with assetStatus and the deliverable POST with a card. No network, no real Neo.
  */
-function runStudioTeam(args, { home, cwd, env = {}, assetStatus = 200, assetError = null }) {
+function runStudioTeam(args, { home, cwd, env = {}, assetStatus = 200, assetError = null, assetSequence = [] }) {
   const dir = tmp("team-fetch");
   const log = path.join(dir, "calls.jsonl");
   const preload = path.join(dir, "fetch.mjs");
   fs.writeFileSync(
     preload,
     `import fs from "node:fs";
+const sequence = ${JSON.stringify(assetSequence)};
+let assetCalls = 0;
 globalThis.fetch = async (url, init = {}) => {
   fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ url: String(url), method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null }) + "\\n");
+  if (String(url).endsWith("/sync-asset")) {
+    const step = sequence[assetCalls++];
+    if (step === "reset") throw Object.assign(new TypeError("fetch failed"), { cause: { code: "UND_ERR_SOCKET" } });
+    if (typeof step === "number") return new Response(JSON.stringify(step < 300 ? { ok: true } : { error: "upstream" }), { status: step, headers: { "content-type": "application/json" } });
+  }
   const reply = String(url).endsWith("/sync-asset")
     ? { status: ${assetStatus}, body: ${assetError === null ? `{ ok: ${assetStatus} < 300 }` : `{ error: ${JSON.stringify(assetError)} }`} }
     : { status: 201, body: { deliverable: { id: "dlv_test", title: "t", kind: "doc" } } };
@@ -1725,9 +1732,10 @@ test("studio-team review: STUDIO_PRODUCT_SLUG/STUDIO_ROLE win, a failed or missi
   );
   assert.equal(r.code, 0, r.err);
   const ups = r.calls.filter((c) => c.url.endsWith("/sync-asset"));
-  assert.deepEqual(ups.map((c) => [c.body.slug, c.body.role, c.body.path]), [["bitcoin-strip", "qa", ".studio/deliverables/s3/hud.png"]]);
+  // A 500 is retried twice (three tries), then the card still goes.
+  assert.deepEqual(ups.map((c) => [c.body.slug, c.body.role, c.body.path]), Array(3).fill(["bitcoin-strip", "qa", ".studio/deliverables/s3/hud.png"]));
   assert.ok(r.calls.at(-1).url.endsWith("/api/lead/deliverables"), "the card is posted even when an upload fails");
-  assert.match(r.err, /warning: uploading \.studio\/deliverables\/s3\/hud\.png to Neo answered HTTP 500/);
+  assert.match(r.err, /warning: uploading \.studio\/deliverables\/s3\/hud\.png to Neo answered HTTP 500 after 3 tries/);
   assert.match(r.err, /escape\.png is not a file in this worktree/);
   assert.match(r.err, /missing\.png is not a file in this worktree/);
   assert.match(r.err, /design\.pen is not a file in this worktree/);
@@ -2037,7 +2045,7 @@ test("studio-team review uploads smallest first and a 400 names the file and Neo
   });
   assert.equal(r.code, 0, r.err);
   const ups = r.calls.filter((c) => c.url.endsWith("/sync-asset")).map((c) => c.body.path);
-  assert.deepEqual(ups, [".studio/deliverables/s3/hud.png", ".studio/deliverables/s3/hud.png", "big.mp4", "big.mp4"]);
+  assert.deepEqual(ups, [...Array(3).fill(".studio/deliverables/s3/hud.png"), ...Array(3).fill("big.mp4")]);
   assert.match(r.err, /uploading \.studio\/deliverables\/s3\/hud\.png to Neo answered HTTP 400: bad path \[token\]/);
   assert.match(r.err, /uploading big\.mp4 to Neo answered HTTP 400/);
   assert.ok(r.calls.at(-1).url.endsWith("/api/lead/deliverables"));
@@ -2404,4 +2412,116 @@ test("studio-team usage: 8 ephemeral workers at once and the take flags", () => 
   assert.doesNotMatch(text, /3 run at once/);
   assert.match(text, /--by <builder role>/);
   assert.match(text, /--take-group <tgrp_id> --take-number <N>/);
+});
+
+// ------------------------------------------------------------------ 0.4.7: review media outside .studio/deliverables
+
+test("extractDeliverableAssets reads docPath and conceptReview screens, and never a secret, whatever its extension", () => {
+  const card = {
+    screenshots: ["reports/m1-visuals/02-full-table-desktop.png", ".env.local/x.png", "config/.ssh/id.png", "notes/client-secret.txt"],
+    docPath: "reports/m1-visuals/README.md",
+    conceptReview: { concepts: [{ screens: [{ url: "concepts/a.webp" }] }] },
+    files: ["ops/password-list.md", "ops/credentials.txt", "docs/design-tokens.md"],
+  };
+  assert.deepEqual(runner.extractDeliverableAssets(card), [
+    "reports/m1-visuals/02-full-table-desktop.png",
+    "concepts/a.webp",
+    "reports/m1-visuals/README.md",
+    "docs/design-tokens.md",
+  ]);
+  assert.equal(runner.safeAssetPath("a/.neo-runner/token.txt"), null);
+  assert.equal(runner.safeAssetPath("keys/private_key.txt"), null);
+});
+
+test("a review-ready.json naming reports/m1-visuals/*.png uploads them (5xx retried in the same pass) before the card syncs", async () => {
+  const f = syncFixture();
+  const engine = path.join(f.dev, "acme-engine-wt");
+  write(path.join(engine, "reports", "m1-visuals", "02-full-table-desktop.png"), "PNG-TABLE");
+  write(path.join(engine, "reports", "m1-visuals", "notes.md"), "# m1");
+  write(path.join(engine, ".env"), "SECRET=1");
+  writeAged(
+    path.join(engine, ".studio", "review-ready.json"),
+    JSON.stringify({ title: "M1 visuals", screenshots: ["reports/m1-visuals/02-full-table-desktop.png"], docPath: "reports/m1-visuals/notes.md", files: [".env", "../acme/x.png"] }),
+    1
+  );
+  const calls = [];
+  let flaky = 1;
+  const fakeFetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url, body });
+    if (url.endsWith("/sync-asset") && body.path.endsWith(".png") && flaky-- > 0) return { ok: false, status: 503, text: async () => "unavailable" };
+    return { ok: true, status: 200 };
+  };
+  const assetSent = new Map();
+  const r = await runner.syncProductFiles({ config: f.config, root: f.root, sent: new Map(), assetSent, assetBackoff: new Map(), sleep: async () => {}, token: "t", fetch: fakeFetch, log: () => {}, logState: { last: null }, assetLogState: { last: null } });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.assets, { sent: 2, failed: 0, status: 200 });
+  assert.deepEqual(
+    calls.map((c) => [c.url.replace("https://neo.example/api/runners/me/", ""), c.body.role ?? null, c.body.path ?? c.body.files.map((x) => x.path).join(",")]),
+    [
+      ["sync-asset", "engine", "reports/m1-visuals/notes.md"],
+      ["sync-asset", "engine", "reports/m1-visuals/02-full-table-desktop.png"],
+      ["sync-asset", "engine", "reports/m1-visuals/02-full-table-desktop.png"],
+      ["sync-files", null, ".studio/review-ready.json"],
+    ]
+  );
+  assert.equal(Buffer.from(calls[2].body.contentBase64, "base64").toString(), "PNG-TABLE");
+  assert.ok(calls.every((c) => !JSON.stringify(c.body).includes("SECRET=1")));
+});
+
+test("paths in .studio/review-media.json (left by studio-team after a failed upload) go up from the background sync", async () => {
+  const f = syncFixture();
+  const engine = path.join(f.dev, "acme-engine-wt");
+  write(path.join(engine, "reports", "m1-visuals", "02-full-table-desktop.png"), "PNG-TABLE");
+  write(path.join(engine, ".studio", "review-media.json"), JSON.stringify({ paths: ["reports/m1-visuals/02-full-table-desktop.png", "/etc/hosts.png", "gone.png"] }));
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) });
+    return { ok: true, status: 200 };
+  };
+  const assetSent = new Map();
+  const r = await runner.syncProductFiles({ config: f.config, root: f.root, sent: new Map(), assetSent, token: "t", fetch: fakeFetch, log: () => {}, logState: { last: null }, assetLogState: { last: null } });
+  assert.deepEqual(r.assets, { sent: 1, failed: 0, status: 200 });
+  assert.deepEqual(calls.map((c) => [c.url.endsWith("/sync-asset"), c.body.slug, c.body.role, c.body.path]), [[true, "acme", "engine", "reports/m1-visuals/02-full-table-desktop.png"]]);
+  assert.equal(runner.REVIEW_MEDIA, ".studio/review-media.json");
+});
+
+test("studio-team review retries a 503 and a stream reset twice, then the file is up and no warning is printed", () => {
+  const f = teamFixture();
+  write(path.join(f.fe, "reports", "m1-visuals", "02-full-table-desktop.png"), "PNG-TABLE");
+  const r = runStudioTeam(["review", "--title", "M1", "--screenshots", "reports/m1-visuals/02-full-table-desktop.png"], {
+    home: f.home,
+    cwd: f.fe,
+    assetSequence: [503, "reset", 200],
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.err, "");
+  assert.deepEqual(r.calls.map((c) => c.url.replace("https://neo.example", "")), [
+    "/api/runners/me/sync-asset",
+    "/api/runners/me/sync-asset",
+    "/api/runners/me/sync-asset",
+    "/api/lead/deliverables",
+  ]);
+  assert.ok(!fs.existsSync(path.join(f.fe, ".studio", "review-media.json")), "nothing pending, nothing recorded");
+});
+
+test("studio-team review: a file still failing after 3 tries is named before the card, recorded for neo-runner, cleared once it lands", () => {
+  const f = teamFixture();
+  write(path.join(f.fe, "reports", "m1-visuals", "02-full-table-desktop.png"), "PNG-TABLE");
+  const args = ["review", "--title", "M1", "--screenshots", "reports/m1-visuals/02-full-table-desktop.png,.studio/deliverables/s3/hud.png"];
+  // hud.png is smaller, so it goes first and lands; the table PNG gets three 502s.
+  const r = runStudioTeam(args, { home: f.home, cwd: f.fe, assetSequence: [200, 502, 502, 502] });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls.filter((c) => c.url.endsWith("/sync-asset")).length, 4);
+  assert.ok(r.calls.at(-1).url.endsWith("/api/lead/deliverables"), "the card still goes");
+  assert.match(r.err, /uploading reports\/m1-visuals\/02-full-table-desktop\.png to Neo answered HTTP 502: upstream after 3 tries/);
+  assert.match(r.err, /1 of 2 review file\(s\) did not reach Neo: reports\/m1-visuals\/02-full-table-desktop\.png\. The card is posted anyway/);
+  const media = path.join(f.fe, ".studio", "review-media.json");
+  assert.deepEqual(JSON.parse(fs.readFileSync(media, "utf8")).paths, ["reports/m1-visuals/02-full-table-desktop.png"]);
+
+  // The next card that gets it up clears it.
+  const r2 = runStudioTeam(args, { home: f.home, cwd: f.fe });
+  assert.equal(r2.code, 0, r2.err);
+  assert.equal(r2.err, "");
+  assert.ok(!fs.existsSync(media));
 });
