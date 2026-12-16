@@ -492,7 +492,7 @@ test("a product with no mapped repo pulls into its first workspace and mirrors i
 
 // ------------------------------------------------------------------ spawn-time mirror
 
-test("mirrorExistingUploads copies only safe regular files from the repo into a new worktree", () => {
+test("mirrorExistingUploads copies only safe regular files from the repo into a new worktree", async () => {
   const { repoDir, wt1 } = product();
   const outside = tmp("outside");
   fs.writeFileSync(path.join(outside, "secret.txt"), "secret");
@@ -508,7 +508,7 @@ test("mirrorExistingUploads copies only safe regular files from the repo into a 
   fs.writeFileSync(path.join(refs, "sub", "a.png"), "png"); // nested: stays behind
   fs.symlinkSync(path.join(outside, "secret.txt"), path.join(refs, "link.txt")); // symlink: stays behind
 
-  const r = up.mirrorExistingUploads(repoDir, wt1);
+  const r = await up.mirrorExistingUploads(repoDir, wt1);
   assert.equal(r.written, 2);
   assert.deepEqual(fs.readdirSync(path.join(wt1, ".studio/cos-attachments")), [UUID + ".zip"]);
   assert.deepEqual(fs.readdirSync(path.join(wt1, "company-os/references")), ["foil.tsx"]);
@@ -516,15 +516,15 @@ test("mirrorExistingUploads copies only safe regular files from the repo into a 
   assert.equal(modeOf(path.join(wt1, ".studio/cos-attachments", UUID + ".zip")), 0o600);
 
   // Idempotent.
-  assert.deepEqual(up.mirrorExistingUploads(repoDir, wt1), { written: 0, unchanged: 2, refused: 0 });
+  assert.deepEqual(await up.mirrorExistingUploads(repoDir, wt1), { written: 0, unchanged: 2, refused: 0 });
   // Same folder: nothing.
-  assert.deepEqual(up.mirrorExistingUploads(repoDir, repoDir), { written: 0, unchanged: 0, refused: 0 });
+  assert.deepEqual(await up.mirrorExistingUploads(repoDir, repoDir), { written: 0, unchanged: 0, refused: 0 });
 
   // A symlinked references folder in the repo is never read from.
   const { repoDir: repo2, wt1: wtB } = product("other");
   fs.mkdirSync(path.join(repo2, "company-os"));
   fs.symlinkSync(outside, path.join(repo2, "company-os/references"));
-  assert.equal(up.mirrorExistingUploads(repo2, wtB).written, 0);
+  assert.equal((await up.mirrorExistingUploads(repo2, wtB)).written, 0);
   assert.ok(!fs.existsSync(path.join(wtB, "company-os")));
 
   // A symlinked target folder in the worktree is refused, never written through.
@@ -534,7 +534,7 @@ test("mirrorExistingUploads copies only safe regular files from the repo into a 
   fs.mkdirSync(path.join(wtC, "company-os"));
   const outside2 = tmp("outside2");
   fs.symlinkSync(outside2, path.join(wtC, "company-os/references"));
-  const r3 = up.mirrorExistingUploads(repo3, wtC);
+  const r3 = await up.mirrorExistingUploads(repo3, wtC);
   assert.equal(r3.written, 0);
   assert.equal(r3.refused, 1);
   assert.deepEqual(fs.readdirSync(outside2), []);
@@ -606,7 +606,7 @@ test("a pulled CoS attachment puts /.studio/cos-attachments/ in the repo's info/
     await up.pullFounderUploads({ products: [p], base: neo.base, token: TOKEN });
     const wt3 = path.join(path.dirname(wt1), "qa");
     gitT(repoDir, "worktree", "add", "-q", "-b", "qa", wt3);
-    assert.equal(up.mirrorExistingUploads(repoDir, wt3).written, 1);
+    assert.equal((await up.mirrorExistingUploads(repoDir, wt3)).written, 1);
     assert.equal(up.excludeCosAttachmentsFromGit(wt3), false);
     assert.equal(ruleCount(exclude), 1);
     assert.equal(gitT(wt3, "status", "--porcelain", "--untracked-files=all"), "");
@@ -652,4 +652,210 @@ test("the exclude is never written through a symlink or a gitdir that does not p
   assert.equal(fs.readFileSync(victim, "utf8"), "untouched\n");
   assert.deepEqual(fs.readdirSync(outside).sort(), ["exclude", "fake-gitdir"]);
   assert.ok(!fs.existsSync(path.join(outside, "fake-gitdir", "info")));
+});
+
+// ------------------------------------------------------------------ 0.4.9: async, instant mirror and the CoS MANIFEST.json
+
+const MANIFEST = ".studio/cos-attachments/MANIFEST.json";
+
+test("MANIFEST.json: exactly that name in cos-attachments, 256 KB at most; every other .json sidecar is still refused", () => {
+  assert.equal(up.COS_MANIFEST_REL, MANIFEST);
+  assert.equal(up.uploadRelPathProblem(MANIFEST), null);
+  assert.equal(up.uploadMaxBytes(MANIFEST), 256 * 1024);
+  for (const bad of [
+    ".studio/cos-attachments/manifest.json",
+    ".studio/cos-attachments/MANIFEST.JSON",
+    ".studio/cos-attachments/MANIFEST.json.zip",
+    ".studio/cos-attachments/MANIFEST.jsonx",
+    ".studio/cos-attachments/xMANIFEST.json",
+    ".studio/cos-attachments/sub/MANIFEST.json",
+    ".studio/cos-attachments/../MANIFEST.json",
+    ".studio/MANIFEST.json",
+    ".studio/cos-attachments/" + UUID + ".json",
+    ".studio/cos-attachments/other.json",
+  ]) assert.notEqual(up.uploadRelPathProblem(bad), null, bad);
+  const e = { slug: "rocket", relPath: MANIFEST, sha256: "a".repeat(64), mtimeMs: 1 };
+  assert.equal(typeof up.checkUploadEntry({ ...e, size: 256 * 1024 }), "object");
+  assert.equal(up.checkUploadEntry({ ...e, size: 256 * 1024 + 1 }), "too big");
+});
+
+test("MANIFEST.json pulls from Neo and mirrors into a worktree 0600, kept out of git like the attachments", async () => {
+  const { p, repoDir, wt1, wt2 } = gitProduct("manifest");
+  const body = Buffer.from(JSON.stringify({ [UUID + ".zip"]: "foil-card-kit.zip" }));
+  const neo = await fakeNeo({ ["manifest|" + MANIFEST]: { bytes: body } });
+  try {
+    const r = await up.pullFounderUploads({ products: [p], base: neo.base, token: TOKEN });
+    assert.equal(r.pulled, 1);
+    assert.equal(r.refused, 0);
+    for (const dir of [repoDir, wt1, wt2]) {
+      assert.deepEqual(fs.readFileSync(path.join(dir, MANIFEST)), body);
+      assert.equal(modeOf(path.join(dir, MANIFEST)), 0o600);
+      assert.equal(gitT(dir, "status", "--porcelain", "--untracked-files=all"), "");
+    }
+  } finally {
+    await neo.close();
+  }
+  // Spawn-time mirror of a repo that has one.
+  const wt3 = path.join(path.dirname(wt1), "qa");
+  gitT(repoDir, "worktree", "add", "-q", "-b", "qa", wt3);
+  assert.equal((await up.mirrorExistingUploads(repoDir, wt3)).written, 1);
+  assert.equal(modeOf(path.join(wt3, MANIFEST)), 0o600);
+  assert.equal(gitT(wt3, "status", "--porcelain", "--untracked-files=all"), "");
+  // Over the cap, it stays behind.
+  const { repoDir: big, wt1: wtBig } = product("bigmanifest");
+  fs.mkdirSync(path.join(big, ".studio/cos-attachments"), { recursive: true });
+  fs.writeFileSync(path.join(big, MANIFEST), Buffer.alloc(256 * 1024 + 1, 0x20));
+  const rb = await up.mirrorExistingUploads(big, wtBig);
+  assert.equal(rb.written, 0);
+  assert.equal(rb.refused, 1);
+  assert.ok(!fs.existsSync(path.join(wtBig, MANIFEST)));
+});
+
+test("mirrorExistingUploads is async and never blocks the event loop, even over many files", async () => {
+  const { repoDir, wt1 } = product("busy");
+  const refs = path.join(repoDir, "company-os/references");
+  fs.mkdirSync(refs, { recursive: true });
+  const mb = Buffer.alloc(1024 * 1024, 7);
+  for (let i = 0; i < 40; i++) fs.writeFileSync(path.join(refs, "ref-" + i + ".png"), mb);
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 1);
+  try {
+    const pending = up.mirrorExistingUploads(repoDir, wt1);
+    assert.ok(pending instanceof Promise, "returns a promise");
+    const r = await pending;
+    assert.equal(r.written, 40);
+    // A sync mirror would have run start to end without a single timer firing in between.
+    assert.ok(ticks > 0, "the event loop ran while mirroring");
+    ticks = 0;
+    const again = await up.mirrorExistingUploads(repoDir, wt1);
+    assert.deepEqual(again, { written: 0, unchanged: 40, refused: 0 });
+  } finally {
+    clearInterval(timer);
+  }
+  assert.equal(modeOf(path.join(wt1, "company-os/references/ref-0.png")), 0o600);
+  // Every copy kept its source's mtime, so the second pass above hashed nothing; check them all, many times over.
+  for (let i = 0; i < 40; i++) {
+    const a = fs.statSync(path.join(refs, "ref-" + i + ".png")).mtimeMs;
+    const b = fs.statSync(path.join(wt1, "company-os/references/ref-" + i + ".png")).mtimeMs;
+    assert.ok(Math.abs(a - b) < 1, "ref-" + i + ": " + a + " vs " + b);
+  }
+});
+
+test("mirrorUpload: size and mtime match is unchanged without hashing; same size new mtime is hashed; different bytes are copied", async () => {
+  const { repoDir, wt1 } = product("fast");
+  const rel = "company-os/references/brief.md";
+  fs.mkdirSync(path.join(repoDir, "company-os/references"), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, rel), "AAAA");
+  assert.equal(await up.mirrorUpload(repoDir, wt1, rel, null), "written");
+  const src = fs.statSync(path.join(repoDir, rel));
+  const dst = path.join(wt1, rel);
+  const near = (a, b) => Math.abs(a - b) < 1;
+  assert.ok(near(fs.statSync(dst).mtimeMs, src.mtimeMs), "the copy keeps the source's mtime");
+  // Same size and mtime: trusted as unchanged, no bytes read (a sync of the same bytes is what this skips).
+  fs.writeFileSync(dst, "BBBB");
+  fs.utimesSync(dst, src.atimeMs / 1000, src.mtimeMs / 1000);
+  assert.equal(await up.mirrorUpload(repoDir, wt1, rel, null), "unchanged");
+  // Same bytes, another mtime: hashed, unchanged, and the mtime is brought in line for next time.
+  fs.writeFileSync(dst, "AAAA");
+  fs.utimesSync(dst, new Date(1000), new Date(1000));
+  assert.equal(await up.mirrorUpload(repoDir, wt1, rel, null), "unchanged");
+  assert.ok(near(fs.statSync(dst).mtimeMs, src.mtimeMs));
+  // Same size, other bytes, another mtime: copied.
+  fs.writeFileSync(dst, "CCCC");
+  fs.utimesSync(dst, new Date(2000), new Date(2000));
+  assert.equal(await up.mirrorUpload(repoDir, wt1, rel, null), "written");
+  assert.equal(fs.readFileSync(dst, "utf8"), "AAAA");
+  // With Neo's sha256, a source that does not match it is never written.
+  fs.rmSync(dst);
+  await assert.rejects(up.mirrorUpload(repoDir, wt1, rel, "0".repeat(64)), up.UploadRefused);
+  assert.ok(!fs.existsSync(dst));
+  assert.deepEqual(fs.readdirSync(path.dirname(dst)), [], "no temp file left behind");
+});
+
+test("the mirror clones with COPYFILE_FICLONE, falls back to a plain copy, and always lands 0600, never executable", async () => {
+  const { repoDir, wt1, wt2 } = product("clone");
+  const rel = "company-os/references/tool.js";
+  fs.mkdirSync(path.join(repoDir, "company-os/references"), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, rel), "console.log(1)");
+  fs.chmodSync(path.join(repoDir, rel), 0o755);
+  const real = fs.promises.copyFile;
+  const flags = [];
+  fs.promises.copyFile = async (src, dst, mode) => {
+    flags.push(mode);
+    if (mode & fs.constants.COPYFILE_FICLONE) {
+      const err = new Error("clone not supported");
+      err.code = "ENOTSUP";
+      throw err;
+    }
+    return real(src, dst, mode);
+  };
+  try {
+    assert.equal(await up.mirrorUpload(repoDir, wt1, rel, null), "written");
+  } finally {
+    fs.promises.copyFile = real;
+  }
+  assert.ok(flags[0] & fs.constants.COPYFILE_FICLONE, "a clone is tried first");
+  assert.ok(flags[0] & fs.constants.COPYFILE_EXCL);
+  assert.ok(!(flags[1] & fs.constants.COPYFILE_FICLONE) && flags[1] & fs.constants.COPYFILE_EXCL, "then a plain exclusive copy");
+  assert.equal(fs.readFileSync(path.join(wt1, rel), "utf8"), "console.log(1)");
+  assert.equal(modeOf(path.join(wt1, rel)), 0o600);
+  // The real clone path (APFS) too.
+  assert.equal(await up.mirrorUpload(repoDir, wt2, rel, null), "written");
+  assert.equal(modeOf(path.join(wt2, rel)), 0o600);
+  assert.deepEqual(fs.readdirSync(path.join(wt2, "company-os/references")), ["tool.js"]);
+});
+
+test("the async mirror still refuses every symlink: source file, source folder, target file and target folder", async () => {
+  const outside = tmp("sym-outside");
+  fs.writeFileSync(path.join(outside, "secret.md"), "secret");
+  const rel = "company-os/references/a.md";
+
+  // Source file is a symlink.
+  const s1 = product("sym1");
+  fs.mkdirSync(path.join(s1.repoDir, "company-os/references"), { recursive: true });
+  fs.symlinkSync(path.join(outside, "secret.md"), path.join(s1.repoDir, rel));
+  await assert.rejects(up.mirrorUpload(s1.repoDir, s1.wt1, rel, null), up.UploadRefused);
+  assert.ok(!fs.existsSync(path.join(s1.wt1, "company-os")));
+
+  // Source folder is a symlink.
+  const s2 = product("sym2");
+  fs.mkdirSync(path.join(s2.repoDir, "company-os"));
+  fs.symlinkSync(outside, path.join(s2.repoDir, "company-os/references"));
+  await assert.rejects(up.mirrorUpload(s2.repoDir, s2.wt1, "company-os/references/secret.md", null), up.UploadRefused);
+
+  // Target file is a symlink: refused, and what it points at is untouched.
+  const s3 = product("sym3");
+  fs.mkdirSync(path.join(s3.repoDir, "company-os/references"), { recursive: true });
+  fs.writeFileSync(path.join(s3.repoDir, rel), "new");
+  fs.mkdirSync(path.join(s3.wt1, "company-os/references"), { recursive: true });
+  fs.symlinkSync(path.join(outside, "secret.md"), path.join(s3.wt1, rel));
+  await assert.rejects(up.mirrorUpload(s3.repoDir, s3.wt1, rel, null), up.UploadRefused);
+  assert.equal(fs.readFileSync(path.join(outside, "secret.md"), "utf8"), "secret");
+
+  // Target folder is a symlink: refused, nothing written through it.
+  const s4 = product("sym4");
+  fs.mkdirSync(path.join(s4.repoDir, "company-os/references"), { recursive: true });
+  fs.writeFileSync(path.join(s4.repoDir, rel), "new");
+  fs.mkdirSync(path.join(s4.wt1, "company-os"));
+  const outside2 = tmp("sym-outside2");
+  fs.symlinkSync(outside2, path.join(s4.wt1, "company-os/references"));
+  await assert.rejects(up.mirrorUpload(s4.repoDir, s4.wt1, rel, null), up.UploadRefused);
+  assert.deepEqual(fs.readdirSync(outside2), []);
+
+  // The worktree root itself a symlink.
+  const s5 = product("sym5");
+  fs.mkdirSync(path.join(s5.repoDir, "company-os/references"), { recursive: true });
+  fs.writeFileSync(path.join(s5.repoDir, rel), "new");
+  const linkRoot = path.join(path.dirname(s5.wt1), "linked");
+  fs.symlinkSync(outside2, linkRoot);
+  await assert.rejects(up.mirrorUpload(s5.repoDir, linkRoot, rel, null), up.UploadRefused);
+  assert.deepEqual(fs.readdirSync(outside2), []);
+
+  // Paths outside the allowlist are refused before any disk access.
+  await assert.rejects(up.mirrorUpload(s5.repoDir, s5.wt1, "company-os/references/run.sh", null), up.UploadRefused);
+  await assert.rejects(up.mirrorUpload(s5.repoDir, s5.wt1, ".studio/cos-attachments/" + UUID + ".json", null), up.UploadRefused);
+});
+
+test("the upload listing waits 30 s before it gives up", () => {
+  assert.equal(up.LIST_TIMEOUT_MS, 30000);
 });

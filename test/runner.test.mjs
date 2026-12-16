@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.8");
+  assert.equal(runner.VERSION, "0.4.9");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.8");
+    assert.equal(r.out.trim(), "neo-runner 0.4.9");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.8/);
+  assert.match(r.out, /neo-runner 0\.4\.9/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -217,16 +217,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.8 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.9 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.8"/);
-  assert.match(text, /version "0\.4\.8"/);
+  assert.match(text, /tag: "v0\.4\.9"/);
+  assert.match(text, /version "0\.4\.9"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.8", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.9", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -636,7 +636,7 @@ test("setupSession picks a seat for claude, codex and agy, applies it, and keeps
   const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
   const body = src.slice(src.indexOf("async function setupSession"), src.indexOf("function settle("));
   assert.match(body, /pickLocalSeat\(cli\.name, \{ session: name \}\)/);
-  assert.match(body, /await applySeatEnv\(name, seat \? seat\.env : null\)/);
+  assert.match(body, /await applySeatEnv\(name, seat \? seat\.env : null, \{ before: lines \}\)/);
   assert.ok(body.indexOf("applySeatEnv") < body.indexOf("respawn-pane"), "the seat env is set before the pane starts");
   assert.ok(!/console\.|seat\.label/.test(body), "setupSession must not log or return the seat");
   assert.match(src, /async killSession\(p\) \{[\s\S]{0,200}?releaseLocalSeat\(p\.tmuxSessionName\)/);
@@ -701,7 +701,9 @@ test("every pane gets STUDIO_DAEMON_URL = config.base and the runner's bin, and 
   const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
   const body = src.slice(src.indexOf("async function setupSession"), src.indexOf("function settle("));
   assert.match(body, /const env = sessionEnv\(p, config\);/);
-  assert.match(body, /for \(const \[k, v\] of env\) await tmux\(\["set-environment"/);
+  // Neo's env goes into the one sourced 0600 script; a value it cannot quote safely gets its own set-environment.
+  assert.match(body, /for \(const \[k, v\] of env\) \{\n\s+if \(TMUX_SCRIPT_VALUE_RE\.test\(v\)\) lines\.push\("set-environment/);
+  assert.match(body, /for \(const \[k, v\] of loose\) await tmux\(\["set-environment"/);
   assert.ok(body.indexOf("set-environment") < body.indexOf("respawn-pane"), "the env is set before the pane starts");
   assert.match(src, /env\.PATH = \[\.\.\.new Set\(\[RUNNER_BIN, /);
 });
@@ -973,9 +975,9 @@ function gitRepo(name) {
 
 const hookCount = (settings) => Object.values(settings.hooks).flat().filter((e) => JSON.stringify(e).includes(runner.HOOK_ENDPOINT)).length;
 
-test("ensureClaudeHook writes Neo's three hooks into settings.local.json and keeps it out of git", () => {
+test("ensureClaudeHook writes Neo's three hooks into settings.local.json and keeps it out of git", async () => {
   const wt = gitRepo("hook-new");
-  const r = runner.ensureClaudeHook(wt, { git: bareGit });
+  const r = await runner.ensureClaudeHook(wt, { git: bareGit });
   assert.equal(r.status, "installed");
   const settings = JSON.parse(fs.readFileSync(path.join(wt, ".claude", "settings.local.json"), "utf8"));
   assert.deepEqual(Object.keys(settings.hooks).sort(), ["Notification", "Stop", "UserPromptSubmit"]);
@@ -998,17 +1000,17 @@ test("ensureClaudeHook writes Neo's three hooks into settings.local.json and kee
   assert.equal(bareGit(wt, ["status", "--porcelain"]), "");
   // A second call changes nothing.
   const before = fs.readFileSync(path.join(wt, ".claude", "settings.local.json"), "utf8");
-  assert.equal(runner.ensureClaudeHook(wt, { git: bareGit }).status, "present");
+  assert.equal((await runner.ensureClaudeHook(wt, { git: bareGit })).status, "present");
   assert.equal(fs.readFileSync(path.join(wt, ".claude", "settings.local.json"), "utf8"), before);
   assert.equal(fs.readFileSync(path.join(wt, ".git", "info", "exclude"), "utf8").match(/settings\.local\.json/g).length, 1);
 });
 
-test("ensureClaudeHook merges into the owner's settings without clobbering or duplicating", () => {
+test("ensureClaudeHook merges into the owner's settings without clobbering or duplicating", async () => {
   const wt = gitRepo("hook-merge");
   const mine = { model: "opus", permissions: { allow: ["Bash(ls)"] }, hooks: { Stop: [{ matcher: "", hooks: [{ type: "command", command: "say done" }] }], PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "true" }] }] } };
   write(path.join(wt, ".claude", "settings.local.json"), JSON.stringify(mine));
-  assert.equal(runner.ensureClaudeHook(wt).status, "installed");
-  assert.equal(runner.ensureClaudeHook(wt).status, "present");
+  assert.equal((await runner.ensureClaudeHook(wt)).status, "installed");
+  assert.equal((await runner.ensureClaudeHook(wt)).status, "present");
   const s = JSON.parse(fs.readFileSync(path.join(wt, ".claude", "settings.local.json"), "utf8"));
   assert.equal(s.model, "opus");
   assert.deepEqual(s.permissions, mine.permissions);
@@ -1018,7 +1020,7 @@ test("ensureClaudeHook merges into the owner's settings without clobbering or du
   assert.equal(hookCount(s), 3);
 });
 
-test("ensureClaudeHook upgrades an unauthenticated legacy hook in place, never duplicating it", () => {
+test("ensureClaudeHook upgrades an unauthenticated legacy hook in place, never duplicating it", async () => {
   const wt = gitRepo("hook-legacy");
   const legacy = (status) =>
     `if [ -n "$STUDIO_SESSION_ID" ] && [ -n "$STUDIO_DAEMON_URL" ]; then curl -s --max-time 2 -X POST "$STUDIO_DAEMON_URL/api/hooks/agent-event" -H 'Content-Type: application/json' -d "{\\"sessionId\\":\\"$STUDIO_SESSION_ID\\",\\"event\\":\\"${status}\\"}" >/dev/null 2>&1 || true; fi`;
@@ -1029,7 +1031,7 @@ test("ensureClaudeHook upgrades an unauthenticated legacy hook in place, never d
   } };
   const file = path.join(wt, ".claude", "settings.local.json");
   write(file, JSON.stringify(mine));
-  const r = runner.ensureClaudeHook(wt, { git: bareGit, baseUrl: "https://neo.w4digital.com/" });
+  const r = await runner.ensureClaudeHook(wt, { git: bareGit, baseUrl: "https://neo.w4digital.com/" });
   assert.equal(r.status, "upgraded");
   const s = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.equal(s.model, "opus");
@@ -1051,7 +1053,7 @@ test("ensureClaudeHook upgrades an unauthenticated legacy hook in place, never d
   }
   // Settled: a second call changes nothing.
   const before = fs.readFileSync(file, "utf8");
-  assert.equal(runner.ensureClaudeHook(wt, { git: bareGit, baseUrl: "https://neo.w4digital.com" }).status, "present");
+  assert.equal((await runner.ensureClaudeHook(wt, { git: bareGit, baseUrl: "https://neo.w4digital.com" })).status, "present");
   assert.equal(fs.readFileSync(file, "utf8"), before);
   // A base URL that is not a plain origin is never baked into the shell command.
   assert.equal(runner.neoClaudeHooks({ baseUrl: "https://x'; rm -rf ~; '" }).Stop[0].hooks[0].command, runner.neoClaudeHooks().Stop[0].hooks[0].command);
@@ -1101,34 +1103,34 @@ test("the hook authenticates from a rotated seat with its own HOME, from the run
   ]);
 });
 
-test("ensureClaudeHook leaves alone a committed settings.json that wires them, a tracked or broken local file", () => {
+test("ensureClaudeHook leaves alone a committed settings.json that wires them, a tracked or broken local file", async () => {
   const shared = gitRepo("hook-shared");
   write(path.join(shared, ".claude", "settings.json"), JSON.stringify({ hooks: { Stop: [{ matcher: "", hooks: [{ type: "command", command: "curl $STUDIO_DAEMON_URL/api/hooks/agent-event" }] }] } }));
-  assert.equal(runner.ensureClaudeHook(shared).status, "present");
+  assert.equal((await runner.ensureClaudeHook(shared)).status, "present");
   assert.ok(!fs.existsSync(path.join(shared, ".claude", "settings.local.json")));
 
   const tracked = gitRepo("hook-tracked");
   write(path.join(tracked, ".claude", "settings.local.json"), "{}\n");
   execFileSync("git", ["-C", tracked, "add", "-f", ".claude/settings.local.json"]);
-  assert.equal(runner.ensureClaudeHook(tracked).status, "skipped");
+  assert.equal((await runner.ensureClaudeHook(tracked)).status, "skipped");
   assert.equal(fs.readFileSync(path.join(tracked, ".claude", "settings.local.json"), "utf8"), "{}\n");
 
   const broken = gitRepo("hook-broken");
   write(path.join(broken, ".claude", "settings.local.json"), "{ not json");
-  assert.equal(runner.ensureClaudeHook(broken).status, "skipped");
+  assert.equal((await runner.ensureClaudeHook(broken)).status, "skipped");
   assert.equal(fs.readFileSync(path.join(broken, ".claude", "settings.local.json"), "utf8"), "{ not json");
 
-  assert.equal(runner.ensureClaudeHook(path.join(broken, "nope")).status, "skipped");
+  assert.equal((await runner.ensureClaudeHook(path.join(broken, "nope"))).status, "skipped");
   // A plain folder (a mapped non-git product) still gets the hooks.
   const plain = tmp("hook-plain");
-  assert.equal(runner.ensureClaudeHook(plain).status, "installed");
+  assert.equal((await runner.ensureClaudeHook(plain)).status, "installed");
 });
 
 test("setupSession installs the hook for Claude sessions only, and it can never fail a spawn", () => {
   const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
   const body = src.slice(src.indexOf("async function setupSession"), src.indexOf("function settle("));
-  assert.match(body, /if \(cli\.name === "claude"\) ensureClaudeHook\(cwd, \{ baseUrl: config\.base \}\);/);
-  const fn = src.slice(src.indexOf("export function ensureClaudeHook"), src.indexOf("// ---", src.indexOf("export function ensureClaudeHook")));
+  assert.match(body, /if \(cli\.name === "claude"\) await ensureClaudeHook\(cwd, \{ baseUrl: config\.base \}\);/);
+  const fn = src.slice(src.indexOf("export async function ensureClaudeHook"), src.indexOf("// ---", src.indexOf("export async function ensureClaudeHook")));
   assert.match(fn, /catch \(err\) \{\n    return \{ status: "skipped"/);
 });
 
@@ -1786,7 +1788,7 @@ test("syncProductFiles finds .studio/deliverables/** in a sibling git worktree (
   // The slug differs from the repo's folder name, so the fe sibling is found only by the repo name or git.
   const config = { base: "https://neo.example", workspaceMap: { "bitcoin-strip": repo } };
 
-  const ps = runner.productDirs(config, root);
+  const ps = await runner.productDirsAsync(config, root);
   const p = ps.find((x) => x.slug === "bitcoin-strip");
   assert.deepEqual(p.roles.map((r) => [r.role, r.dir]).sort(), [["engine", fs.realpathSync(engine)], ["fe", fe]].sort());
 
@@ -2093,7 +2095,7 @@ test("killSession with removeWorktree removes an ephemeral worker's worktree and
   const out = runWithHome(
     home,
     `const config = r.readConfig();
-const wt = r.workspaceFor("space", "engine-w-dead-air", config);
+const wt = await r.workspaceFor("space", "engine-w-dead-air", config);
 const kill = (role, extra = {}) => r.handlers.killSession({ tmuxSessionName: "studio__space__" + role, removeWorktree: true, slug: "space", role, ...extra });
 const first = await kill("engine-w-dead-air");
 const again = await kill("engine-w-dead-air");
@@ -2116,7 +2118,7 @@ test("killSession with removeWorktree keeps a worker branch with unmerged commit
   const { home, repo } = workerHome();
   const out = runWithHome(
     home,
-    `const wt = r.workspaceFor("space", "fe-w-hud", r.readConfig());
+    `const wt = await r.workspaceFor("space", "fe-w-hud", r.readConfig());
 const { execFileSync } = await import("node:child_process");
 const fs = await import("node:fs");
 fs.writeFileSync(wt + "/hud.js", "x");
@@ -2136,8 +2138,8 @@ test("killSession refuses to remove lead, engine or a traversal, and never fails
   const out = runWithHome(
     home,
     `const config = r.readConfig();
-r.workspaceFor("space", "lead", config);
-r.workspaceFor("space", "engine", config);
+await r.workspaceFor("space", "lead", config);
+await r.workspaceFor("space", "engine", config);
 const res = {};
 for (const [slug, role] of [["space", "lead"], ["space", "engine"], ["space", "../space"], ["..", "engine-w-x"], ["space", "engine-w-x/../../lead"]]) {
   res[slug + "|" + role] = await r.handlers.killSession({ tmuxSessionName: "studio__space__engine-w-x", removeWorktree: true, slug, role });
@@ -2156,7 +2158,7 @@ process.stdout.write(JSON.stringify(res));`
   assert.match(bareGit(repo, ["worktree", "list"]), /space\/lead/);
 });
 
-test("removeWorkerWorktree refuses a worker folder that is a symlink out of <root>/<slug>/ or onto the mapped repo", () => {
+test("removeWorkerWorktree refuses a worker folder that is a symlink out of <root>/<slug>/ or onto the mapped repo", async () => {
   const root = tmp("worker-root");
   const outside = tmp("worker-outside");
   write(path.join(outside, "keep.txt"), "keep");
@@ -2168,15 +2170,15 @@ test("removeWorkerWorktree refuses a worker folder that is a symlink out of <roo
   const config = { workspaceMap: { space: repo } };
   const calls = [];
   const git = (args) => calls.push(args);
-  assert.throws(() => runner.removeWorkerWorktree("space", "engine-w-evil", config, { root, git }), /escapes/);
-  assert.throws(() => runner.removeWorkerWorktree("space", "engine-w-repo", config, { root, git }), /escapes|mapped repo/);
-  assert.throws(() => runner.removeWorkerWorktree("space", "engine", config, { root, git }), /not an ephemeral worker/);
+  await assert.rejects(runner.removeWorkerWorktree("space", "engine-w-evil", config, { root, git }), /escapes/);
+  await assert.rejects(runner.removeWorkerWorktree("space", "engine-w-repo", config, { root, git }), /escapes|mapped repo/);
+  await assert.rejects(runner.removeWorkerWorktree("space", "engine", config, { root, git }), /not an ephemeral worker/);
   assert.equal(calls.length, 0, "no git command runs for a refused folder");
   assert.ok(fs.existsSync(path.join(outside, "keep.txt")));
   assert.ok(fs.existsSync(path.join(repo, "keep.txt")));
   // A plain leftover folder (no git worktree) is removed, and git worktree prune + branch -d still run.
   write(path.join(root, "space", "be-w-old", "x.txt"), "x");
-  const r = runner.removeWorkerWorktree("space", "be-w-old", config, { root, git });
+  const r = await runner.removeWorkerWorktree("space", "be-w-old", config, { root, git });
   assert.equal(r.removed, true);
   assert.ok(!fs.existsSync(path.join(root, "space", "be-w-old")));
   assert.deepEqual(calls.map((c) => c.slice(2).join(" ")), ["worktree remove --force " + path.join(root, "space", "be-w-old"), "worktree prune", "branch -d agent/be-w-old"]);
@@ -2524,4 +2526,135 @@ test("studio-team review: a file still failing after 3 tries is named before the
   assert.equal(r2.code, 0, r2.err);
   assert.equal(r2.err, "");
   assert.ok(!fs.existsSync(media));
+});
+
+// ------------------------------------------------------------------ 0.4.9: nothing on the spawn path freezes the event loop
+
+const SRC = () => fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
+const fnBody = (src, head) => {
+  const i = src.indexOf(head);
+  assert.ok(i >= 0, head);
+  const end = src.indexOf("\n}\n", i);
+  return src.slice(i, end);
+};
+
+test("git, worktree and login-shell calls on the spawn, kill and sync paths are async, never execFileSync", () => {
+  const src = SRC();
+  for (const head of [
+    "export async function workspaceFor",
+    "async function workspaceForLocked",
+    "export async function removeWorkerWorktree",
+    "export function which(",
+    "export async function whichAsync",
+    "async function gitQuiet",
+    "async function excludeFromGit",
+    "export async function ensureClaudeHook",
+    "export function refreshRepoWorktrees",
+    "export function repoWorktrees",
+    "async function setupSession",
+  ]) assert.ok(!/execFileSync|spawnSync|readFileSync\(.*\.zip/.test(fnBody(src, head)), head + " must not block");
+  assert.match(src, /const execFileAsync = promisify\(execFile\);/);
+  assert.match(fnBody(src, "export async function removeWorkerWorktree"), /await fs\.promises\.rm\(target, \{ recursive: true, force: true \}\)/);
+});
+
+test("setupSession readies the folder, hook and uploads before any tmux session exists, and kills one it could not finish", () => {
+  const body = fnBody(SRC(), "async function setupSession");
+  const newSession = body.indexOf('"new-session"');
+  for (const step of ["await workspaceFor(", "await ensureClaudeHook(", "await mirrorExistingUploads(repoRoot, cwd)"]) {
+    assert.ok(body.indexOf(step) > 0 && body.indexOf(step) < newSession, step + " runs before new-session");
+  }
+  assert.match(body, /catch \(err\) \{\n\s+\/\/ A session this spawn made[^\n]*\n\s+if \(created\) await tmux\(\["kill-session"/);
+  // ~25 tmux processes per spawn before; now kill, new, list, one sourced script and respawn.
+  const calls = body.match(/await tmux\(\[/g) || [];
+  assert.ok(calls.length <= 6, "tmux calls in setupSession: " + calls.length);
+  assert.ok(!/for \(const opt of/.test(body), "no per-option tmux call");
+  // set-option needs the pane form "=name:" (tmux refuses "=name" there); the lines must use it.
+  assert.match(body, /lines\.push\("set-option -t '" \+ pane\(name\) \+ "' "/);
+});
+
+test("the batched tmux script sets options and env on a real session in one source-file, then is deleted", { skip: !fs.existsSync("/opt/homebrew/bin/tmux") && !fs.existsSync("/usr/local/bin/tmux") }, async () => {
+  const sock = "neo-runner-test-batch-" + process.pid;
+  const name = "studio__batch-test__builder";
+  const dir = tmp("batch-env");
+  const argvSeen = [];
+  const run = async (args) => {
+    argvSeen.push(args);
+    return execFileSync("tmux", ["-L", sock, ...args], { encoding: "utf8" });
+  };
+  execFileSync("tmux", ["-L", sock, "new-session", "-d", "-s", name, "sleep 60"]);
+  try {
+    const secret = "sk-" + "q".repeat(40) + " $HOME #{session_name} ~ \"quoted\" ;";
+    const before = [
+      "set-option -t '=" + name + ":' status 'off'",
+      "set-option -t '=" + name + ":' history-limit '50000'",
+      "set-option -t '=" + name + ":' mouse 'on'",
+      "set-environment -t '=" + name + "' STUDIO_SECRET '" + secret + "'",
+    ];
+    await runner.applySeatEnv(name, { HOME: "/tmp/seat" }, { run, dir, before });
+    assert.equal(argvSeen.length, 1, "one tmux process");
+    assert.equal(argvSeen[0][0], "source-file");
+    const env = execFileSync("tmux", ["-L", sock, "show-environment", "-t", "=" + name], { encoding: "utf8" });
+    assert.ok(env.split("\n").includes("STUDIO_SECRET=" + secret), "the value arrives verbatim, nothing expanded:\n" + env);
+    assert.match(env, /^HOME=\/tmp\/seat$/m);
+    const opt = (k) => execFileSync("tmux", ["-L", sock, "show-options", "-v", "-t", "=" + name + ":", k], { encoding: "utf8" }).trim();
+    assert.equal(opt("status"), "off");
+    assert.equal(opt("history-limit"), "50000");
+    assert.equal(opt("mouse"), "on");
+    assert.deepEqual(fs.readdirSync(dir), [], "the 0600 script is unlinked");
+    assert.ok(argvSeen.every((a) => !a.join(" ").includes("q".repeat(40))), "no secret on argv");
+  } finally {
+    try {
+      execFileSync("tmux", ["-L", sock, "kill-server"]);
+    } catch {}
+  }
+});
+
+test("upload pull backoff: listing failures skip 1, 2, 4... passes up to the cap, one good pass resets it", () => {
+  const st = { failures: 0, skip: 0 };
+  const passes = (n) => {
+    let ran = 0;
+    for (let i = 0; i < n; i++) if (runner.uploadBackoffAllows(st)) ran++;
+    return ran;
+  };
+  assert.equal(passes(1), 1);
+  runner.uploadBackoffRecord({ ok: false, reason: "list" }, st);
+  assert.equal(st.skip, 1);
+  assert.equal(passes(2), 1, "one pass skipped");
+  runner.uploadBackoffRecord({ ok: false, reason: "list" }, st);
+  assert.equal(st.skip, 2);
+  for (let i = 0; i < 10; i++) runner.uploadBackoffRecord({ ok: false, reason: "list" }, st);
+  assert.equal(st.skip, runner.UPLOAD_BACKOFF_MAX_SKIP);
+  runner.uploadBackoffRecord({ ok: true, pulled: 0 }, st);
+  assert.deepEqual(st, { failures: 0, skip: 0 });
+  // Not paired, or a 404 Neo: never a backoff.
+  runner.uploadBackoffRecord({ ok: false, reason: "not paired" }, st);
+  runner.uploadBackoffRecord({ ok: true, status: 404, skipped: "x" }, st);
+  assert.deepEqual(st, { failures: 0, skip: 0 });
+  assert.match(SRC(), /uploadBackoffAllows\(\)/);
+});
+
+test("workspaceFor is async and serialises two spawns of one folder, so git worktree add runs once", { skip: spawnSync("git", ["--version"]).status !== 0 }, async () => {
+  const root = tmp("ws-lock");
+  const repo = gitRepo("ws-lock-repo");
+  execFileSync("git", ["-C", repo, "commit", "-q", "--allow-empty", "-m", "init"], { env: { ...process.env, ...NO_GLOBAL_GIT, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@x", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@x" } });
+  const config = { workspaceMap: { space: repo } };
+  const adds = [];
+  const git = async (args) => {
+    if (args.includes("add")) adds.push(args);
+    await new Promise((r) => setTimeout(r, 20));
+    return execFileSync("git", args, { encoding: "utf8", stdio: "pipe" });
+  };
+  const a = runner.workspaceFor("space", "engine", config, { root, git });
+  const b = runner.workspaceFor("space", "engine", config, { root, git });
+  assert.ok(a instanceof Promise);
+  const [wa, wb] = await Promise.all([a, b]);
+  assert.equal(wa, wb);
+  assert.equal(adds.length, 1, "one worktree add");
+  assert.ok(fs.existsSync(path.join(wa, ".git")));
+});
+
+test("productDirsAsync waits for git worktree list; productDirs never runs git itself", { skip: spawnSync("git", ["--version"]).status !== 0 }, async () => {
+  const body = fnBody(SRC(), "export function repoWorktrees");
+  assert.ok(!/gitAsync|execFile/.test(body));
+  assert.match(SRC(), /const products = o\.products \|\| \(await productDirsAsync\(config, o\.root \|\| WORKSPACES_ROOT\)\);/);
 });
