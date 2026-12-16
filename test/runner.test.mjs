@@ -953,7 +953,7 @@ test("syncProductFiles posts only changes with the runner token, and retries aft
 
 test("run() starts the file sync, and the heartbeat never waits on it", () => {
   const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
-  assert.match(src, /connect\(\);\n  startFileSync\(\);\n\}/);
+  assert.match(src, /connect\(\);\n  startFileSync\(\);\n  startTmuxSocketGuard\(\);\n\}/);
   assert.equal(runner.SYNC_INTERVAL_MS, 15000);
   const body = src.slice(src.indexOf("function startFileSync"), src.indexOf("function arg(argv"));
   assert.match(body, /if \(syncRunning\) return;/);
@@ -1542,4 +1542,86 @@ test("setupSession pre-trusts the folder after the seat is applied and before th
   const trust = body.indexOf("preTrustWorktree(cli.name, cwd,");
   assert.ok(trust > body.indexOf("await applySeatEnv("));
   assert.ok(trust < body.indexOf('"respawn-pane"'));
+});
+
+test("keepTmuxSocketFresh bumps the socket's mtime so macOS /tmp cleanup never sees it as stale, and never throws", () => {
+  const dir = tmp("tmux-fresh");
+  const sock = path.join(dir, "default");
+  write(sock, "");
+  const old = new Date(Date.now() - 5 * 24 * 3600 * 1000);
+  fs.utimesSync(sock, old, old);
+  const now = Date.now();
+  assert.equal(runner.keepTmuxSocketFresh({ sockPath: sock, now }), true);
+  assert.ok(Math.abs(fs.statSync(sock).mtimeMs - now) < 2000);
+  assert.ok(Math.abs(fs.statSync(sock).atimeMs - now) < 2000);
+  assert.equal(runner.keepTmuxSocketFresh({ sockPath: path.join(dir, "gone") }), false);
+  assert.equal(runner.keepTmuxSocketFresh({ sockPath: null }), false);
+  assert.equal(runner.tmuxSocketPath({ TMUX_TMPDIR: "/x" }, 501), "/x/tmux-501/default");
+  assert.equal(runner.tmuxSocketPath({}, 501), "/tmp/tmux-501/default");
+  assert.equal(runner.tmuxSocketPath({ TMUX_SOCKET: "/y" }, 501), null);
+  assert.equal(runner.tmuxSocketPath({}, null), null);
+});
+
+test("findDefaultTmuxServers keeps daemonised default servers and skips -L/-S servers and clients", () => {
+  const ps = {
+    1007: "    1 /opt/homebrew/bin/tmux new-session -d -s studio__a__b -c /x zsh -lc 'ls -L /tmp'",
+    2001: "    1 tmux -L neo-runner-test-123 new-session -d -s x",
+    2002: "    1 tmux -uS /tmp/other new-session -d",
+    2003: "  777 tmux attach -t studio__a__b",
+    2004: "    1 tmux -f /etc/tmux.conf -L x new-session",
+  };
+  const run = (cmd, args) => {
+    if (cmd === "pgrep") return Object.keys(ps).join("\n") + "\n";
+    return ps[args[args.length - 1]];
+  };
+  assert.deepEqual(runner.findDefaultTmuxServers({ run, uid: 501 }), [1007]);
+  assert.deepEqual(runner.findDefaultTmuxServers({ run: () => { throw new Error("no match"); }, uid: 501 }), []);
+  assert.equal(runner.tmuxArgsUseCustomSocket("tmux -f conf new-session -L"), false, "-L after the command is not a tmux flag");
+});
+
+test("healTmuxSocket sends SIGUSR1 to the one live default server when its socket was unlinked, once a minute", () => {
+  const sock = path.join(tmp("tmux-heal"), "default");
+  const kills = [];
+  const logs = [];
+  const state = { last: -Infinity };
+  const base = { sockPath: sock, state, servers: () => [1007], kill: (pid, sig) => kills.push([pid, sig]), log: (l) => logs.push(l) };
+  const r = runner.healTmuxSocket({ ...base, now: 1_000_000 });
+  assert.deepEqual(r, { healed: true, pid: 1007 });
+  assert.deepEqual(kills, [[1007, "SIGUSR1"]]);
+  assert.deepEqual(logs, ["neo-runner: recreated missing tmux socket via SIGUSR1 (pid 1007)"]);
+  // Cooldown: not again within 60 s, again after.
+  assert.equal(runner.healTmuxSocket({ ...base, now: 1_000_000 + 59_000 }).reason, "cooldown");
+  assert.equal(kills.length, 1);
+  assert.equal(runner.healTmuxSocket({ ...base, now: 1_000_000 + 61_000 }).healed, true);
+  assert.equal(kills.length, 2);
+  // Socket present: nothing to do. No server or two servers: nothing signalled.
+  write(sock, "");
+  assert.equal(runner.healTmuxSocket({ ...base, state: { last: -Infinity } }).reason, "present");
+  fs.rmSync(sock);
+  assert.equal(runner.healTmuxSocket({ ...base, state: { last: -Infinity }, servers: () => [] }).reason, "none");
+  assert.equal(runner.healTmuxSocket({ ...base, state: { last: -Infinity }, servers: () => [1, 2] }).reason, "ambiguous");
+  assert.equal(runner.healTmuxSocket({ ...base, sockPath: null }).reason, "off");
+  // A test server on -L is never a candidate, end to end through findDefaultTmuxServers.
+  const run = (cmd, args) => (cmd === "pgrep" ? "2001\n" : "    1 tmux -L neo-runner-test-9 new-session -d");
+  assert.equal(runner.healTmuxSocket({ ...base, state: { last: -Infinity }, servers: () => runner.findDefaultTmuxServers({ run, uid: 501 }) }).reason, "none");
+  assert.equal(kills.length, 2);
+});
+
+test("a real tmux server recreates its unlinked socket on SIGUSR1", { skip: !fs.existsSync("/opt/homebrew/bin/tmux") && !fs.existsSync("/usr/local/bin/tmux") }, async () => {
+  const dir = tmp("tmux-usr1");
+  const sock = path.join(dir, "s");
+  execFileSync("tmux", ["-S", sock, "new-session", "-d", "-s", "x", "sleep 60"]);
+  try {
+    const pid = Number(execFileSync("tmux", ["-S", sock, "display-message", "-p", "#{pid}"], { encoding: "utf8" }).trim());
+    fs.rmSync(sock);
+    assert.throws(() => execFileSync("tmux", ["-S", sock, "has-session", "-t", "=x"], { stdio: "pipe" }));
+    const r = runner.healTmuxSocket({ sockPath: sock, state: { last: -Infinity }, servers: () => [pid], log: () => {} });
+    assert.equal(r.healed, true);
+    for (let i = 0; i < 40 && !fs.existsSync(sock); i++) await new Promise((res) => setTimeout(res, 50));
+    execFileSync("tmux", ["-S", sock, "has-session", "-t", "=x"]);
+  } finally {
+    try {
+      execFileSync("tmux", ["-S", sock, "kill-server"], { stdio: "pipe" });
+    } catch {}
+  }
 });
