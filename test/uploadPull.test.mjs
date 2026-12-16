@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -552,4 +553,103 @@ test("writeUploadAtomic refuses bad bytes, bad paths and blocked kinds before to
   // A folder where the file should be is refused.
   fs.mkdirSync(path.join(repoDir, "company-os/references/b.png"));
   assert.throws(() => up.writeUploadAtomic(repoDir, "company-os/references/b.png", b, sha(b)), up.UploadRefused);
+});
+
+// ------------------------------------------------------------------ CoS attachments never reach git
+
+const gitT = (cwd, ...args) =>
+  execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+/** A real git repo with one commit and two linked worktrees (git worktree add). */
+function gitProduct(slug = "rocket") {
+  const base = tmp(slug + "-git");
+  const repoDir = path.join(base, "repo");
+  fs.mkdirSync(repoDir);
+  gitT(repoDir, "init", "-q", "-b", "main");
+  gitT(repoDir, "commit", "-q", "--allow-empty", "-m", "init");
+  const wt1 = path.join(base, "wt", "lead");
+  const wt2 = path.join(base, "wt", "engine-w-a");
+  gitT(repoDir, "worktree", "add", "-q", "-b", "lead", wt1);
+  gitT(repoDir, "worktree", "add", "-q", "-b", "engine", wt2);
+  return { p: { slug, repoDir, roles: [{ role: "lead", dir: wt1 }, { role: "engine-w-a", dir: wt2 }] }, repoDir, wt1, wt2 };
+}
+
+const ruleCount = (file) => fs.readFileSync(file, "utf8").split("\n").filter((l) => l.trim() === up.COS_EXCLUDE_RULE).length;
+
+test("a pulled CoS attachment puts /.studio/cos-attachments/ in the repo's info/exclude once; git add -A never stages it", async () => {
+  const { p, repoDir, wt1, wt2 } = gitProduct();
+  const exclude = path.join(repoDir, ".git", "info", "exclude");
+  fs.writeFileSync(exclude, "# owner's own\n*.owner"); // no trailing newline: kept intact
+  const png = Buffer.from("\u0089PNG founder screenshot");
+  const cosRel = ".studio/cos-attachments/" + UUID + ".png";
+  const neo = await fakeNeo({ ["rocket|" + cosRel]: { bytes: png } });
+  try {
+    const r = await up.pullFounderUploads({ products: [p], base: neo.base, token: TOKEN });
+    assert.equal(r.pulled, 1);
+    assert.equal(r.mirrored, 2);
+    const text = fs.readFileSync(exclude, "utf8");
+    assert.ok(text.startsWith("# owner's own\n*.owner\n"), text);
+    assert.equal(ruleCount(exclude), 1);
+    // Linked worktrees share the common dir's exclude: no info/exclude inside their per-worktree gitdirs.
+    assert.ok(!fs.existsSync(path.join(repoDir, ".git", "worktrees", "lead", "info")));
+    for (const dir of [repoDir, wt1, wt2]) {
+      assert.deepEqual(fs.readFileSync(path.join(dir, cosRel)), png);
+      gitT(dir, "add", "-A");
+      assert.equal(gitT(dir, "diff", "--cached", "--name-only"), "");
+      assert.equal(gitT(dir, "status", "--porcelain", "--untracked-files=all"), "");
+    }
+
+    // Again, unchanged, and a spawn-time mirror into a new worktree: still exactly one rule.
+    await up.pullFounderUploads({ products: [p], base: neo.base, token: TOKEN });
+    const wt3 = path.join(path.dirname(wt1), "qa");
+    gitT(repoDir, "worktree", "add", "-q", "-b", "qa", wt3);
+    assert.equal(up.mirrorExistingUploads(repoDir, wt3).written, 1);
+    assert.equal(up.excludeCosAttachmentsFromGit(wt3), false);
+    assert.equal(ruleCount(exclude), 1);
+    assert.equal(gitT(wt3, "status", "--porcelain", "--untracked-files=all"), "");
+  } finally {
+    await neo.close();
+  }
+});
+
+test("the exclude is never written through a symlink or a gitdir that does not point back", () => {
+  const outside = tmp("outside-git");
+  const victim = path.join(outside, "exclude");
+  fs.writeFileSync(victim, "untouched\n");
+
+  // .git/info/exclude a symlink: refused, the target untouched.
+  const { repoDir: a } = gitProduct("a");
+  fs.rmSync(path.join(a, ".git", "info"), { recursive: true, force: true });
+  fs.mkdirSync(path.join(a, ".git", "info"));
+  fs.symlinkSync(victim, path.join(a, ".git", "info", "exclude"));
+  assert.equal(up.gitExcludeFile(a), null);
+  assert.equal(up.excludeCosAttachmentsFromGit(a), false);
+
+  // .git/info a symlinked folder: refused.
+  const { repoDir: b } = gitProduct("b");
+  fs.rmSync(path.join(b, ".git", "info"), { recursive: true, force: true });
+  fs.symlinkSync(outside, path.join(b, ".git", "info"));
+  assert.equal(up.excludeCosAttachmentsFromGit(b), false);
+
+  // A .git file pointing at a folder outside that does not point back: refused.
+  const c = tmp("c");
+  fs.mkdirSync(path.join(outside, "fake-gitdir"));
+  fs.writeFileSync(path.join(c, ".git"), "gitdir: " + path.join(outside, "fake-gitdir") + "\n");
+  fs.writeFileSync(path.join(outside, "fake-gitdir", "commondir"), "..\n");
+  assert.equal(up.excludeCosAttachmentsFromGit(c), false);
+
+  // .git itself a symlink: refused.
+  const d = tmp("d");
+  fs.symlinkSync(path.join(a, ".git"), path.join(d, ".git"));
+  assert.equal(up.excludeCosAttachmentsFromGit(d), false);
+
+  // Not a git checkout at all: nothing written, nothing thrown.
+  assert.equal(up.excludeCosAttachmentsFromGit(tmp("plain")), false);
+
+  assert.equal(fs.readFileSync(victim, "utf8"), "untouched\n");
+  assert.deepEqual(fs.readdirSync(outside).sort(), ["exclude", "fake-gitdir"]);
+  assert.ok(!fs.existsSync(path.join(outside, "fake-gitdir", "info")));
 });
