@@ -39,21 +39,6 @@ const USAGE = `studio-team: manage your specialist team (lead only)
   studio-team ab <role> --models <m1>,<m2> [--type <taskType>] [--title <t>] [--experiment <expId>] <prompt...>
                                                      race models on one task from a pinned commit
 
-Ephemeral workers (short-lived helpers on their own worktree, e.g. engine-w-dead-air):
-  studio-team workers                                list active, queued and handed_to_qa workers
-                                                     (id, label, status, branch, model)
-  studio-team worker-spawn --label "<title>" [--parent engine] [--model <profile>] "<brief>"
-  studio-team worker-spawn --label "<title>" --stdin <<'EOF'
-  ...
-  EOF
-                                                     start a worker (queued when every seat is busy);
-                                                     prints its wrk_ id and status
-  studio-team worker-done <wrkId> [--clean|--merged] [--summary "<text>"]
-                                                     hand the worker's branch to QA (handed_to_qa); with
-                                                     --merged (or --clean) mark it merged and remove its
-                                                     worktree (its branch is kept if it has unmerged commits)
-  Uses STUDIO_PRODUCT_ID and STUDIO_LEAD_TOKEN (or STUDIO_SESSION_TOKEN) from the session.
-
 Intentional waits (the whole-team-idle watchdog nudges you after 6 idle minutes):
   studio-team snooze <minutes> --reason "<what the team is waiting on>"
                                                      declare a deliberate wait (a long CI run, a build, a render)
@@ -74,6 +59,16 @@ Founder review cards (things the founder must see, play or sign off):
   In .studio/review-ready.json the same field is "judgeRubric".
   --videos are inline .mp4/.webm clips the founder plays on the card. Any review of motion, animation,
   transitions or game feel needs a clip or --url; terminal run commands for the founder are refused.
+
+Engine ephemeral workers (parallel short-lived builders, each on its own branch and worktree; 3 run at once, the rest queue):
+  studio-team workers                                list them (wrk_ id, label, status, branch)
+  studio-team worker-spawn --label "<2-4 words>" [--parent engine] [--model <profile>] --prompt "<scoped brief>"
+                                                     start one (lead only); --prompt - reads the brief from stdin
+  studio-team worker-done <wrkId> --summary "<one plain sentence>"
+                                                     the worker itself: done, tests pass, hand to QA (QA and Lead are told)
+  studio-team worker-clean <wrkId> [--merged|--failed] [--summary "..."]
+                                                     lead: after the merge (or to give up), kill it and remove its worktree;
+                                                     the branch stays
 
 Chief of Staff threads (a CoS handoff or question carries [THREAD: <id>]):
   studio-team thread-reply <id> "<concise answer>"   report back on the thread: CoS posts it in the founder's
@@ -228,7 +223,7 @@ function parseArgs(argv) {
         flags[name] = v;
       } else if (name === "help") {
         flags.help = true;
-      } else if (name === "remove-worktree" || name === "clean" || name === "merged" || name === "stat" || name === "json" || name === "all" || name === "stdin") {
+      } else if (name === "remove-worktree" || name === "clean" || name === "merged" || name === "failed" || name === "stat" || name === "json" || name === "all" || name === "stdin") {
         flags[name] = true;
       } else {
         die(`unknown flag --${name}\n\n${USAGE}`, EXIT.usage);
@@ -279,38 +274,6 @@ async function sessionApi(method, path, body) {
     die("neither STUDIO_LEAD_TOKEN nor STUDIO_SESSION_TOKEN is set: run this inside a session Studio OS spawned (restart it if it predates thread replies).", EXIT.auth);
   }
   return request(method, `/api/session${path}`, { "x-studio-session-token": token }, body);
-}
-
-/**
- * The product-scoped API (/api/products/<STUDIO_PRODUCT_ID>/...), authed as lead (STUDIO_LEAD_TOKEN) or, failing
- * that, as the session itself (STUDIO_SESSION_TOKEN). Used by the ephemeral worker commands.
- */
-async function productApi(method, path, body) {
-  const productId = String(process.env.STUDIO_PRODUCT_ID || "").trim();
-  if (!productId) die("STUDIO_PRODUCT_ID is not set: run this inside a session Studio OS spawned.", EXIT.usage);
-  const lead = process.env.STUDIO_LEAD_TOKEN;
-  const session = process.env.STUDIO_SESSION_TOKEN;
-  if (!lead && !session) {
-    die("neither STUDIO_LEAD_TOKEN nor STUDIO_SESSION_TOKEN is set: run this inside a session Studio OS spawned.", EXIT.auth);
-  }
-  const auth = lead ? { "x-studio-lead-token": lead } : { "x-studio-session-token": session };
-  return request(method, `/api/products/${encodeURIComponent(productId)}${path}`, auth, body);
-}
-
-const LISTED_WORKER_STATUSES = new Set(["active", "queued", "handed_to_qa"]);
-
-function printWorkers(data) {
-  const all = Array.isArray(data) ? data : data.workers || [];
-  const workers = all.filter((w) => LISTED_WORKER_STATUSES.has(w.status));
-  if (workers.length === 0) {
-    console.log('no active workers: studio-team worker-spawn --label "<title>" "<brief>"');
-    return;
-  }
-  const lines = [[pad("ID", 16), pad("LABEL", 28), pad("STATUS", 13), pad("BRANCH", 28), "MODEL"].join(" ")];
-  for (const w of workers) {
-    lines.push([pad(w.id, 16), pad(w.label, 28), pad(w.status, 13), pad(w.branch, 28), w.modelProfile || w.model || ""].join(" ").trimEnd());
-  }
-  console.log(lines.join("\n"));
 }
 
 // Bundled with neo-runner. STUDIO_DAEMON_URL is Neo's public URL (neo-runner sets it to the URL this Mac paired
@@ -940,43 +903,42 @@ async function main() {
       break;
     }
     case "workers": {
-      if (rest.length > 0) die(`workers takes no arguments.`, EXIT.usage);
-      out(await productApi("GET", "/workers"), printWorkers);
+      out(await api("GET", "/workers"), (d) => {
+        const rows = d.workers || [];
+        if (!rows.length) return console.log(`no ephemeral workers (cap ${d.cap})`);
+        console.log(`${d.activeCount}/${d.cap} running`);
+        for (const w of rows) console.log(`${w.id}  ${pad(w.status, 13)} ${pad(w.label, 24)} ${w.branch}${w.progressSummary ? `  ${String(w.progressSummary).slice(0, 80)}` : ""}`);
+      });
       break;
     }
     case "worker-spawn": {
-      const label = String(flags.label || "").trim();
-      if (!label) die(`worker-spawn needs --label "<title>".\n\n${USAGE}`, EXIT.usage);
-      if (flags.stdin && rest.length > 0) die(`worker-spawn takes the brief from stdin OR from arguments, not both.`, EXIT.usage);
-      if (flags.stdin && process.stdin.isTTY) die(`worker-spawn --stdin needs the brief on stdin: studio-team worker-spawn --label "..." --stdin <<'EOF' ... EOF`, EXIT.usage);
-      const brief = flags.stdin ? (await readStdin()).trim() : await promptFrom(rest);
-      if (!brief) die(`worker-spawn needs a brief: studio-team worker-spawn --label "${label}" --stdin <<'EOF' ... EOF`, EXIT.usage);
+      const label = typeof flags.label === "string" ? flags.label.trim() : "";
+      const brief = flags.prompt === "-" ? (await readStdin()).trim() : typeof flags.prompt === "string" ? flags.prompt.trim() : "";
+      if (!label || !brief) die(`worker-spawn needs --label "<2-4 words>" and --prompt "<scoped brief>" (or --prompt - with a heredoc).`, EXIT.usage);
       const body = { label, brief };
-      if (flags.parent) body.parentRole = String(flags.parent).trim();
-      if (flags.model) body.modelProfile = flags.model;
-      out(await productApi("POST", "/workers", body), (d) => {
-        const w = d.worker || d;
-        console.log(`worker ${w.id} ${w.status}${w.branch ? ` on ${w.branch}` : ""}: ${w.label || label}`);
-      });
+      if (typeof flags.parent === "string") body.parentRole = flags.parent;
+      if (typeof flags.model === "string") body.modelProfile = flags.model;
+      out(await api("POST", "/workers", body), (d) =>
+        console.log(`${d.started ? "started" : "queued"} ${d.workers.map((w) => `${w.id} (${w.label}) on ${w.branch}`).join(", ")}`)
+      );
       break;
     }
     case "worker-done": {
       const id = (rest[0] || "").trim();
-      if (!id) die(`worker-done needs a <wrkId>: studio-team worker-done wrk_... [--merged] [--summary "..."] (see: studio-team workers).`, EXIT.usage);
-      if (rest.length > 1) die(`worker-done takes one id; put the note in --summary "...".`, EXIT.usage);
-      const merged = flags.merged === true || flags.clean === true;
-      const body = merged ? { status: "merged", removeWorktree: true } : { status: "handed_to_qa" };
-      const summary = String(flags.summary || "").trim();
-      if (summary) body.summary = summary;
-      out(await productApi("POST", `/workers/${encodeURIComponent(id)}/complete`, body), (d) => {
-        const w = d.worker || d;
-        const status = w.status || body.status;
-        console.log(
-          status === "merged"
-            ? `worker ${id} merged${d.removedWorktree === false ? "; its worktree was kept" : "; its worktree is being removed"}`
-            : `worker ${id} handed to QA (${status})`
-        );
-      });
+      if (!id) die(`worker-done needs the worker id: studio-team worker-done <wrkId> --summary "..."`, EXIT.usage);
+      const body = typeof flags.summary === "string" ? { summary: flags.summary } : {};
+      const path = `/workers/${encodeURIComponent(id)}/complete`;
+      const data = process.env.STUDIO_LEAD_TOKEN ? await api("POST", path, body) : await sessionApi("POST", path, body);
+      out(data, (d) => console.log(`${id} handed to QA on ${d.worker.branch}: QA and Lead verify and merge it`));
+      break;
+    }
+    case "worker-clean": {
+      const id = (rest[0] || "").trim();
+      if (!id) die(`worker-clean needs the worker id: studio-team worker-clean <wrkId> [--merged|--failed]`, EXIT.usage);
+      const body = { ...(flags.merged ? { merged: true } : flags.failed ? { failed: true } : { clean: true }), ...(typeof flags.summary === "string" ? { summary: flags.summary } : {}) };
+      out(await api("POST", `/workers/${encodeURIComponent(id)}/complete`, body), (d) =>
+        console.log(`${id} ${d.worker.status}: session stopped, worktree removed, branch ${d.worker.branch} kept`)
+      );
       break;
     }
     case "objective":

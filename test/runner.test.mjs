@@ -2191,79 +2191,124 @@ globalThis.fetch = async (url, init = {}) => {
   const r = spawnSync(process.execPath, ["--import", preload, STUDIO_TEAM, ...args], {
     encoding: "utf8",
     input,
-    env: { PATH: process.env.PATH, HOME: tmp("worker-cli-home"), STUDIO_DAEMON_URL: "https://neo.example", STUDIO_PRODUCT_ID: "prd_1", STUDIO_LEAD_TOKEN: "lead_TOKEN", ...env },
+    env: { PATH: process.env.PATH, HOME: tmp("worker-cli-home"), STUDIO_DAEMON_URL: "https://neo.example", STUDIO_LEAD_TOKEN: "lead_TOKEN", ...env },
   });
   const calls = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
   return { code: r.status, out: r.stdout, err: r.stderr, calls };
 }
 
-test("studio-team workers lists active, queued and handed_to_qa workers in a table", () => {
+// Mirrors studio-os-neo packages/daemon/src/workerRoutes.ts: the lead door is /api/lead/workers[...] with
+// x-studio-lead-token; a worker finishing itself is /api/session/workers/:id/complete with x-studio-session-token.
+test("studio-team workers: GET /api/lead/workers with the lead token, prints running/cap and each row", () => {
   const reply = {
     workers: [
-      { id: "wrk_a1", label: "Dead air fix", status: "active", branch: "agent/engine-w-dead-air", modelProfile: "claude-opus" },
-      { id: "wrk_b2", label: "HUD polish", status: "queued", branch: "agent/fe-w-hud", modelProfile: "codex" },
-      { id: "wrk_c3", label: "Smoke", status: "handed_to_qa", branch: "agent/qa-w-smoke", model: "sonnet" },
-      { id: "wrk_d4", label: "Old", status: "merged", branch: "agent/engine-w-old", modelProfile: "x" },
+      { id: "wrk_0123456789ab", label: "Dead air fix", status: "running", branch: "agent/engine-w-dead-air", progressSummary: "wiring the fade" },
+      { id: "wrk_ba9876543210", label: "HUD polish", status: "queued", branch: "agent/engine-w-hud" },
     ],
+    activeCount: 1,
+    cap: 3,
   };
   const r = runWorkerCli(["workers"], { reply });
   assert.equal(r.code, 0, r.err);
   assert.equal(r.calls.length, 1);
-  assert.equal(r.calls[0].url, "https://neo.example/api/products/prd_1/workers");
+  assert.equal(r.calls[0].url, "https://neo.example/api/lead/workers");
   assert.equal(r.calls[0].method, "GET");
   assert.equal(r.calls[0].headers["x-studio-lead-token"], "lead_TOKEN");
   const lines = r.out.trim().split("\n");
-  assert.match(lines[0], /^ID\s+LABEL\s+STATUS\s+BRANCH\s+MODEL$/);
-  assert.equal(lines.length, 4);
-  assert.match(lines[1], /^wrk_a1\s+Dead air fix\s+active\s+agent\/engine-w-dead-air\s+claude-opus$/);
-  assert.match(lines[2], /^wrk_b2\s+HUD polish\s+queued\s+agent\/fe-w-hud\s+codex$/);
-  assert.match(lines[3], /^wrk_c3\s+Smoke\s+handed_to_qa\s+agent\/qa-w-smoke\s+sonnet$/);
-  assert.ok(!r.out.includes("wrk_d4"));
-  // With only a session token it authenticates as the session; without a product id it stops before any call.
-  const s = runWorkerCli(["workers"], { reply: { workers: [] }, env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" } });
-  assert.equal(s.code, 0, s.err);
-  assert.equal(s.calls[0].headers["x-studio-session-token"], "sess_TOKEN");
-  assert.ok(!("x-studio-lead-token" in s.calls[0].headers));
-  assert.match(s.out, /no active workers/);
-  const n = runWorkerCli(["workers"], { env: { STUDIO_PRODUCT_ID: "" } });
-  assert.equal(n.code, 2);
-  assert.equal(n.calls.length, 0);
+  assert.equal(lines[0], "1/3 running");
+  assert.match(lines[1], /^wrk_0123456789ab {2}running\s+Dead air fix\s+agent\/engine-w-dead-air {2}wiring the fade$/);
+  assert.match(lines[2], /^wrk_ba9876543210 {2}queued\s+HUD polish\s+agent\/engine-w-hud$/);
+  const empty = runWorkerCli(["workers"], { reply: { workers: [], activeCount: 0, cap: 3 } });
+  assert.equal(empty.out.trim(), "no ephemeral workers (cap 3)");
+  const json = runWorkerCli(["workers", "--json"], { reply });
+  assert.deepEqual(JSON.parse(json.out), reply);
+  // Lead only: a session token alone is refused before any call.
+  const s = runWorkerCli(["workers"], { env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" } });
+  assert.equal(s.code, 3);
+  assert.equal(s.calls.length, 0);
 });
 
-test("studio-team worker-spawn posts label, parent, model and brief (args or --stdin) and prints the id and status", () => {
-  const reply = { worker: { id: "wrk_new", status: "queued", label: "Dead air fix", branch: "agent/engine-w-dead-air" } };
-  const r = runWorkerCli(["worker-spawn", "--label", "Dead air fix", "--parent", "engine", "--model", "claude-opus", "Fix the", "dead air"], { reply });
+test("studio-team worker-spawn: POST /api/lead/workers { label, brief, parentRole?, modelProfile? }, --prompt or --prompt -", () => {
+  const reply = { groupId: "grp_1", started: 1, queued: 0, workers: [{ id: "wrk_0123456789ab", label: "Dead air fix", status: "running", branch: "agent/engine-w-dead-air" }] };
+  const r = runWorkerCli(["worker-spawn", "--label", "Dead air fix", "--parent", "engine", "--model", "claude-opus", "--prompt", "Fix the dead air"], { reply });
   assert.equal(r.code, 0, r.err);
-  assert.equal(r.calls[0].url, "https://neo.example/api/products/prd_1/workers");
+  assert.equal(r.calls[0].url, "https://neo.example/api/lead/workers");
   assert.equal(r.calls[0].method, "POST");
+  assert.equal(r.calls[0].headers["x-studio-lead-token"], "lead_TOKEN");
   assert.deepEqual(r.calls[0].body, { label: "Dead air fix", brief: "Fix the dead air", parentRole: "engine", modelProfile: "claude-opus" });
-  assert.equal(r.out.trim(), "worker wrk_new queued on agent/engine-w-dead-air: Dead air fix");
-  const s = runWorkerCli(["worker-spawn", "--label", "HUD", "--stdin"], { reply: { worker: { id: "wrk_2", status: "active" } }, input: "line `one`\n$two\n" });
-  assert.equal(s.code, 0, s.err);
-  assert.deepEqual(s.calls[0].body, { label: "HUD", brief: "line `one`\n$two" });
-  assert.equal(s.out.trim(), "worker wrk_2 active: HUD");
-  const noLabel = runWorkerCli(["worker-spawn", "brief"]);
-  assert.equal(noLabel.code, 2);
-  assert.equal(noLabel.calls.length, 0);
+  assert.equal(r.out.trim(), "started wrk_0123456789ab (Dead air fix) on agent/engine-w-dead-air");
+  const q = runWorkerCli(["worker-spawn", "--label", "HUD", "--prompt", "-"], {
+    reply: { groupId: "grp_2", started: 0, queued: 1, workers: [{ id: "wrk_ba9876543210", label: "HUD", status: "queued", branch: "agent/engine-w-hud" }] },
+    input: "line `one`\n$two\n",
+  });
+  assert.equal(q.code, 0, q.err);
+  assert.deepEqual(q.calls[0].body, { label: "HUD", brief: "line `one`\n$two" });
+  assert.equal(q.out.trim(), "queued wrk_ba9876543210 (HUD) on agent/engine-w-hud");
+  for (const args of [["worker-spawn", "--prompt", "brief"], ["worker-spawn", "--label", "HUD"]]) {
+    const bad = runWorkerCli(args);
+    assert.equal(bad.code, 2, args.join(" "));
+    assert.equal(bad.calls.length, 0);
+  }
+  const conflict = runWorkerCli(["worker-spawn", "--label", "X", "--prompt", "y"], { status: 409, reply: { error: "Space is paused: resume it before starting workers." } });
+  assert.equal(conflict.code, 4);
+  assert.match(conflict.err, /resume it before starting workers/);
 });
 
-test("studio-team worker-done hands to QA by default, --merged/--clean mark merged with worktree cleanup", () => {
-  const qa = runWorkerCli(["worker-done", "wrk_a1", "--summary", "dead air gone"], { reply: { worker: { id: "wrk_a1", status: "handed_to_qa" } } });
-  assert.equal(qa.code, 0, qa.err);
-  assert.equal(qa.calls[0].url, "https://neo.example/api/products/prd_1/workers/wrk_a1/complete");
-  assert.equal(qa.calls[0].method, "POST");
-  assert.deepEqual(qa.calls[0].body, { status: "handed_to_qa", summary: "dead air gone" });
-  assert.equal(qa.out.trim(), "worker wrk_a1 handed to QA (handed_to_qa)");
-  for (const flag of ["--merged", "--clean"]) {
-    const m = runWorkerCli(["worker-done", "wrk_a1", flag], { reply: { worker: { id: "wrk_a1", status: "merged" } } });
-    assert.equal(m.code, 0, m.err);
-    assert.deepEqual(m.calls[0].body, { status: "merged", removeWorktree: true });
-    assert.equal(m.out.trim(), "worker wrk_a1 merged; its worktree is being removed");
-  }
+test("studio-team worker-done: lead posts to /api/lead/.../complete, a worker alone to /api/session/.../complete, body { summary }", () => {
+  const reply = { worker: { id: "wrk_0123456789ab", status: "handed_to_qa", branch: "agent/engine-w-dead-air" } };
+  const lead = runWorkerCli(["worker-done", "wrk_0123456789ab", "--summary", "dead air gone"], { reply });
+  assert.equal(lead.code, 0, lead.err);
+  assert.equal(lead.calls[0].url, "https://neo.example/api/lead/workers/wrk_0123456789ab/complete");
+  assert.equal(lead.calls[0].method, "POST");
+  assert.equal(lead.calls[0].headers["x-studio-lead-token"], "lead_TOKEN");
+  assert.deepEqual(lead.calls[0].body, { summary: "dead air gone" });
+  assert.equal(lead.out.trim(), "wrk_0123456789ab handed to QA on agent/engine-w-dead-air: QA and Lead verify and merge it");
+  const worker = runWorkerCli(["worker-done", "wrk_0123456789ab", "--summary", "dead air gone"], { reply, env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" } });
+  assert.equal(worker.code, 0, worker.err);
+  assert.equal(worker.calls[0].url, "https://neo.example/api/session/workers/wrk_0123456789ab/complete");
+  assert.equal(worker.calls[0].headers["x-studio-session-token"], "sess_TOKEN");
+  assert.ok(!("x-studio-lead-token" in worker.calls[0].headers));
+  assert.deepEqual(worker.calls[0].body, { summary: "dead air gone" });
+  const bare = runWorkerCli(["worker-done", "wrk_0123456789ab"], { reply });
+  assert.deepEqual(bare.calls[0].body, {});
   const missing = runWorkerCli(["worker-done"]);
   assert.equal(missing.code, 2);
   assert.equal(missing.calls.length, 0);
-  const notFound = runWorkerCli(["worker-done", "wrk_zz"], { status: 404, reply: { error: "no such worker" } });
+  const none = runWorkerCli(["worker-done", "wrk_0123456789ab"], { env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "" } });
+  assert.equal(none.code, 3);
+  assert.equal(none.calls.length, 0);
+  const sibling = runWorkerCli(["worker-done", "wrk_ba9876543210"], {
+    status: 403,
+    reply: { error: "Worker wrk_ba9876543210 is not this session's: a worker can only finish itself." },
+    env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" },
+  });
+  assert.equal(sibling.code, 3);
+  assert.match(sibling.err, /can only finish itself/);
+  const notFound = runWorkerCli(["worker-done", "wrk_000000000000"], { status: 404, reply: { error: "no such worker" } });
   assert.equal(notFound.code, 6);
   assert.match(notFound.err, /no such worker/);
+});
+
+test("studio-team worker-clean: lead posts { clean | merged | failed, summary? } to /api/lead/workers/:id/complete", () => {
+  const cases = [
+    [[], { clean: true }, "cleaned"],
+    [["--merged", "--summary", "landed on main"], { merged: true, summary: "landed on main" }, "merged"],
+    [["--failed"], { failed: true }, "failed"],
+  ];
+  for (const [extra, body, status] of cases) {
+    const r = runWorkerCli(["worker-clean", "wrk_0123456789ab", ...extra], { reply: { worker: { id: "wrk_0123456789ab", status, branch: "agent/engine-w-dead-air" } } });
+    assert.equal(r.code, 0, `${extra.join(" ")}: ${r.err}`);
+    assert.equal(r.calls[0].url, "https://neo.example/api/lead/workers/wrk_0123456789ab/complete");
+    assert.equal(r.calls[0].method, "POST");
+    assert.equal(r.calls[0].headers["x-studio-lead-token"], "lead_TOKEN");
+    assert.deepEqual(r.calls[0].body, body);
+    assert.equal(r.out.trim(), `wrk_0123456789ab ${status}: session stopped, worktree removed, branch agent/engine-w-dead-air kept`);
+  }
+  const missing = runWorkerCli(["worker-clean"]);
+  assert.equal(missing.code, 2);
+  assert.equal(missing.calls.length, 0);
+  // Lead only: a worker can never clean itself or a sibling.
+  const s = runWorkerCli(["worker-clean", "wrk_0123456789ab"], { env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" } });
+  assert.equal(s.code, 3);
+  assert.equal(s.calls.length, 0);
 });
