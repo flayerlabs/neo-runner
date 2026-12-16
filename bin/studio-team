@@ -51,6 +51,10 @@ Founder review cards (things the founder must see, play or sign off):
                      [--kind game_poc|web_preview|design_pen|doc|diff] [--stage <label>] [--effect <what Approve does>]
                      [--judge "<rubric>"] [--screenshots a.png,b.png] [--videos clip.mp4,b.webm] [--doc <path.md>]
                      [--pen <file.pen>] [--experiment <expId>]                 (alias: submit; paths are relative to your worktree)
+                     [--by <builder role>] [--take-group <tgrp_id> --take-number <N>]
+  --by names the builder who made the work when you submit it for them (the card's quiet byline). A whole-task
+  regenerate brief gives you --take-group and --take-number: pass both so your full take lands on the same card.
+  Lead submits with its own token; any other builder (a regenerate worker, a specialist) with its session token.
   The files a card names (--screenshots, --videos, --doc, --pen) are uploaded to Neo before the card is posted.
   --judge (alias --judge-rubric) is WHAT THE FOUNDER SHOULD JUDGE: 2-4 short "• quality: what good looks like"
   lines, shown always-expanded above "If you approve". REQUIRED with --url or --kind game_poc: every playable
@@ -60,7 +64,7 @@ Founder review cards (things the founder must see, play or sign off):
   --videos are inline .mp4/.webm clips the founder plays on the card. Any review of motion, animation,
   transitions or game feel needs a clip or --url; terminal run commands for the founder are refused.
 
-Engine ephemeral workers (parallel short-lived builders, each on its own branch and worktree; 3 run at once, the rest queue):
+Engine ephemeral workers (parallel short-lived builders, each on its own branch and worktree; 8 run at once, the rest queue):
   studio-team workers                                list them (wrk_ id, label, status, branch)
   studio-team worker-spawn --label "<2-4 words>" [--parent engine] [--model <profile>] --prompt "<scoped brief>"
                                                      start one (lead only); --prompt - reads the brief from stdin
@@ -196,6 +200,9 @@ function parseArgs(argv) {
     "videos",
     "doc",
     "pen",
+    "by",
+    "take-group",
+    "take-number",
     // ephemeral workers
     "label",
     "parent",
@@ -267,7 +274,7 @@ async function api(method, path, body) {
   return request(method, `/api/lead${path}`, { "x-studio-lead-token": token }, body);
 }
 
-/** A specialist's own session API (STUDIO_SESSION_TOKEN): only thread-reply uses it. */
+/** A builder's own session API (STUDIO_SESSION_TOKEN): thread-reply, worker-done, and review from a non-lead builder. */
 async function sessionApi(method, path, body) {
   const token = process.env.STUDIO_SESSION_TOKEN;
   if (!token) {
@@ -829,12 +836,19 @@ async function main() {
     case "submit": {
       if (rest.length > 0) die(`review takes flags only; put the title in --title "...".`, EXIT.usage);
       const body = await reviewBody(flags);
+      // Lead submits through its token; any other builder (a regenerate worker, a specialist) through its own session.
+      const lead = Boolean(process.env.STUDIO_LEAD_TOKEN);
       // The card's media goes up to Neo first, so the card never lands with broken images.
-      // (Only when the card can be posted at all: without the lead token api() stops below.)
-      if (process.env.STUDIO_LEAD_TOKEN) await uploadReviewAssets(body);
-      out(await api("POST", "/deliverables", body), (d) => {
+      // (Only when the card can be posted at all: with neither token sessionApi() stops below.)
+      if (lead || process.env.STUDIO_SESSION_TOKEN) await uploadReviewAssets(body);
+      const data = lead ? await api("POST", "/deliverables", body) : await sessionApi("POST", "/deliverables", body);
+      out(data, (d) => {
         const c = d.deliverable;
-        console.log(`review card ${c.id} is in the founder's Ready for Review queue: "${c.title}" (${c.kind})`);
+        console.log(
+          c.takeGroupId && (c.takeNumber ?? 1) > 1
+            ? `Take ${c.takeNumber} (${c.id}) landed on the same review card as ${c.takeGroupId}: "${c.title}" (${c.kind})`
+            : `review card ${c.id} is in the founder's Ready for Review queue: "${c.title}" (${c.kind})`
+        );
         if (c.judgeRubric) console.log(`what to judge:\n${c.judgeRubric}`);
       });
       break;
@@ -1012,8 +1026,15 @@ async function reviewBody(flags) {
       doc: "docPath",
       pen: "penFile",
       experiment: "experimentId",
+      by: "createdByRole",
+      "take-group": "takeGroupId",
     })
   );
+  if (flags["take-number"] !== undefined) {
+    const n = Number(flags["take-number"]);
+    if (!Number.isInteger(n) || n < 1) die(`--take-number must be a whole number (2, 3, ...).`, EXIT.usage);
+    body.takeNumber = n;
+  }
   if (flags.screenshots !== undefined) {
     body.screenshots = String(flags.screenshots)
       .split(",")

@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.5");
+  assert.equal(runner.VERSION, "0.4.6");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.5");
+    assert.equal(r.out.trim(), "neo-runner 0.4.6");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.5/);
+  assert.match(r.out, /neo-runner 0\.4\.6/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -217,16 +217,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.5 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.6 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.5"/);
-  assert.match(text, /version "0\.4\.5"/);
+  assert.match(text, /tag: "v0\.4\.6"/);
+  assert.match(text, /version "0\.4\.6"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.5", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.6", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -2311,4 +2311,97 @@ test("studio-team worker-clean: lead posts { clean | merged | failed, summary? }
   const s = runWorkerCli(["worker-clean", "wrk_0123456789ab"], { env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" } });
   assert.equal(s.code, 3);
   assert.equal(s.calls.length, 0);
+});
+
+// ------------------------------------------------------------------ 0.4.6: whole-task Regenerate takes (studio-os-neo 3c03d4f)
+
+test("studio-team review: --by, --take-group, --take-number become createdByRole, takeGroupId, takeNumber", () => {
+  const f = teamFixture();
+  const r = runStudioTeam(["review", "--title", "Stage 3 HUD", "--by", "engine", "--take-group", "tgrp_abc", "--take-number", "2"], { home: f.home, cwd: f.fe });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls.length, 1);
+  assert.equal(r.calls[0].url, "https://neo.example/api/lead/deliverables");
+  assert.deepEqual(r.calls[0].body, { title: "Stage 3 HUD", createdByRole: "engine", takeGroupId: "tgrp_abc", takeNumber: 2 });
+  assert.equal(typeof r.calls[0].body.takeNumber, "number");
+  // Without the flags, none of the fields is sent.
+  const plain = runStudioTeam(["review", "--title", "Plain"], { home: f.home, cwd: f.fe });
+  assert.equal(plain.code, 0, plain.err);
+  assert.deepEqual(plain.calls[0].body, { title: "Plain" });
+  // --flag=value works the same.
+  const eq = runStudioTeam(["submit", "--title", "T", "--take-number=1"], { home: f.home, cwd: f.fe });
+  assert.equal(eq.code, 0, eq.err);
+  assert.equal(eq.calls[0].body.takeNumber, 1);
+});
+
+test("studio-team review: --take-number must be a whole number >= 1, refused before any upload or call", () => {
+  const f = teamFixture();
+  for (const bad of ["0", "-1", "1.5", "two", ""]) {
+    const r = runStudioTeam(["review", "--title", "T", "--screenshots", ".studio/deliverables/s3/hud.png", "--take-number", bad], { home: f.home, cwd: f.fe });
+    assert.equal(r.code, 2, `--take-number ${JSON.stringify(bad)}: ${r.err}`);
+    assert.match(r.err, /--take-number must be a whole number/);
+    assert.equal(r.calls.length, 0, bad);
+  }
+  const missing = runStudioTeam(["review", "--title", "T", "--take-number"], { home: f.home, cwd: f.fe });
+  assert.equal(missing.code, 2);
+  assert.equal(missing.calls.length, 0);
+});
+
+test("studio-team review without the lead token: media uploads first, then the take posts to /api/session/deliverables", () => {
+  const f = teamFixture();
+  const r = runStudioTeam(
+    ["review", "--title", "Take 2", "--screenshots", ".studio/deliverables/s3/hud.png", "--videos", ".studio/deliverables/s3/run.webm", "--by", "engine", "--take-group", "tgrp_abc", "--take-number", "2"],
+    { home: f.home, cwd: f.fe, env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" } }
+  );
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.err, "");
+  assert.deepEqual(r.calls.map((c) => c.url), [
+    "https://neo.example/api/runners/me/sync-asset",
+    "https://neo.example/api/runners/me/sync-asset",
+    "https://neo.example/api/session/deliverables",
+  ]);
+  for (const c of r.calls.slice(0, 2)) assert.equal(c.headers.authorization, "Bearer rt_SECRET_TOKEN");
+  assert.deepEqual(r.calls.slice(0, 2).map((c) => c.body.path), [".studio/deliverables/s3/hud.png", ".studio/deliverables/s3/run.webm"]);
+  const card = r.calls[2];
+  assert.equal(card.method, "POST");
+  assert.equal(card.headers["x-studio-session-token"], "sess_TOKEN");
+  assert.ok(!("x-studio-lead-token" in card.headers));
+  assert.ok(!JSON.stringify(card).includes("rt_SECRET_TOKEN"));
+  assert.deepEqual(card.body, {
+    title: "Take 2",
+    screenshots: [".studio/deliverables/s3/hud.png"],
+    videos: [".studio/deliverables/s3/run.webm"],
+    createdByRole: "engine",
+    takeGroupId: "tgrp_abc",
+    takeNumber: 2,
+  });
+  // With the lead token, the lead door is used even when a session token is also set.
+  const both = runStudioTeam(["review", "--title", "T"], { home: f.home, cwd: f.fe, env: { STUDIO_SESSION_TOKEN: "sess_TOKEN" } });
+  assert.equal(both.calls[0].url, "https://neo.example/api/lead/deliverables");
+  assert.equal(both.calls[0].headers["x-studio-lead-token"], "lead_TOKEN");
+  // Neither token: refused with the auth exit code, nothing uploaded, nothing posted.
+  const none = runStudioTeam(["review", "--title", "T", "--screenshots", ".studio/deliverables/s3/hud.png"], { home: f.home, cwd: f.fe, env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "" } });
+  assert.equal(none.code, 3);
+  assert.equal(none.calls.length, 0);
+});
+
+test("studio-team review prints the Take line when the card joins an existing take group", () => {
+  const r = runWorkerCli(["review", "--title", "Take 2", "--take-group", "tgrp_abc", "--take-number", "2"], {
+    env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" },
+    status: 201,
+    reply: { deliverable: { id: "dlv_2", title: "Take 2", kind: "game_poc", takeGroupId: "tgrp_abc", takeNumber: 2 } },
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls[0].url, "https://neo.example/api/session/deliverables");
+  assert.equal(r.out.trim(), `Take 2 (dlv_2) landed on the same review card as tgrp_abc: "Take 2" (game_poc)`);
+  const first = runWorkerCli(["review", "--title", "Take 1"], { status: 201, reply: { deliverable: { id: "dlv_1", title: "Take 1", kind: "doc", takeGroupId: "tgrp_abc", takeNumber: 1 } } });
+  assert.equal(first.out.trim(), `review card dlv_1 is in the founder's Ready for Review queue: "Take 1" (doc)`);
+});
+
+test("studio-team usage: 8 ephemeral workers at once and the take flags", () => {
+  const r = spawnSync(process.execPath, [STUDIO_TEAM, "--help"], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: tmp("usage-home") } });
+  const text = r.stdout + r.stderr;
+  assert.match(text, /8 run at once/);
+  assert.doesNotMatch(text, /3 run at once/);
+  assert.match(text, /--by <builder role>/);
+  assert.match(text, /--take-group <tgrp_id> --take-number <N>/);
 });
