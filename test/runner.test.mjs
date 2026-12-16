@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.3");
+  assert.equal(runner.VERSION, "0.4.4");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.3");
+    assert.equal(r.out.trim(), "neo-runner 0.4.4");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.3/);
+  assert.match(r.out, /neo-runner 0\.4\.4/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -217,16 +217,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.3 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.4 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.3"/);
-  assert.match(text, /version "0\.4\.3"/);
+  assert.match(text, /tag: "v0\.4\.4"/);
+  assert.match(text, /version "0\.4\.4"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.3", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.4", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -1634,7 +1634,7 @@ const STUDIO_TEAM = path.join(ROOT, "bin", "studio-team");
  * Run bin/studio-team with a stand-in fetch (preloaded with --import) that records every call to a file and answers
  * sync-asset with assetStatus and the deliverable POST with a card. No network, no real Neo.
  */
-function runStudioTeam(args, { home, cwd, env = {}, assetStatus = 200 }) {
+function runStudioTeam(args, { home, cwd, env = {}, assetStatus = 200, assetError = null }) {
   const dir = tmp("team-fetch");
   const log = path.join(dir, "calls.jsonl");
   const preload = path.join(dir, "fetch.mjs");
@@ -1644,7 +1644,7 @@ function runStudioTeam(args, { home, cwd, env = {}, assetStatus = 200 }) {
 globalThis.fetch = async (url, init = {}) => {
   fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ url: String(url), method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null }) + "\\n");
   const reply = String(url).endsWith("/sync-asset")
-    ? { status: ${assetStatus}, body: { ok: ${assetStatus} < 300 } }
+    ? { status: ${assetStatus}, body: ${assetError === null ? `{ ok: ${assetStatus} < 300 }` : `{ error: ${JSON.stringify(assetError)} }`} }
     : { status: 201, body: { deliverable: { id: "dlv_test", title: "t", kind: "doc" } } };
   return new Response(JSON.stringify(reply.body), { status: reply.status, headers: { "content-type": "application/json" } });
 };
@@ -1695,13 +1695,13 @@ test("studio-team review uploads --screenshots, --videos and --doc to sync-asset
     assert.equal(c.headers.authorization, "Bearer rt_SECRET_TOKEN");
     assert.equal(c.method, "POST");
   }
-  // Slug from workspaceMap, role from the sibling worktree's name; paths as the card names them, from the worktree root.
+  // Slug from workspaceMap, role from the sibling worktree's name; paths as the card names them, from the worktree root, smallest first.
   assert.deepEqual(
     ups.map((c) => [c.body.slug, c.body.role, c.body.path, Buffer.from(c.body.contentBase64, "base64").toString(), c.body.sha256]),
     [
       ["thebitcoinstrip", "fe", ".studio/deliverables/s3/hud.png", "PNG-HUD", crypto.createHash("sha256").update("PNG-HUD").digest("hex")],
-      ["thebitcoinstrip", "fe", ".studio/deliverables/s3/run.webm", "WEBM-RUN", crypto.createHash("sha256").update("WEBM-RUN").digest("hex")],
       ["thebitcoinstrip", "fe", "docs/notes.md", "# notes", crypto.createHash("sha256").update("# notes").digest("hex")],
+      ["thebitcoinstrip", "fe", ".studio/deliverables/s3/run.webm", "WEBM-RUN", crypto.createHash("sha256").update("WEBM-RUN").digest("hex")],
     ]
   );
   // The card itself goes with the lead token and never carries the runner token.
@@ -1848,4 +1848,198 @@ test("listDeliverableAssets stops at 60 files, and a symlinked .studio or delive
   fs.mkdirSync(path.join(third, ".studio"));
   fs.symlinkSync(path.join(wt, ".studio", "deliverables"), path.join(third, ".studio", "deliverables"));
   assert.deepEqual(runner.listDeliverableAssets(third), []);
+});
+
+// ------------------------------------------------------------------ 0.4.4: one bad asset never blocks the rest
+
+/** A product with a small PNG, a medium PNG and a big MP4 under .studio/deliverables (alphabetically the MP4 first). */
+function assetOrderFixture() {
+  const f = syncFixture();
+  const qa = path.join(f.dev, "acme-qa-wt");
+  const d = path.join(qa, ".studio", "deliverables");
+  write(path.join(d, "dead-air-gameplay-web.mp4"), "M".repeat(50000));
+  write(path.join(d, "dead-air-trigger-banner.png"), "B".repeat(2000));
+  write(path.join(d, "dead-air-turbo.png"), "T".repeat(500));
+  return { ...f, qa };
+}
+
+const assetOpts = (f, fetch, extra = {}) => ({
+  config: f.config,
+  root: f.root,
+  sent: new Map(),
+  assetSent: new Map(),
+  assetBackoff: new Map(),
+  sleep: async () => {},
+  token: "rt_SECRET_TOKEN",
+  fetch,
+  log: () => {},
+  logState: { last: null },
+  assetLogState: { last: null },
+  ...extra,
+});
+
+test("syncProductFiles uploads small PNGs before a large MP4, whatever their names", async () => {
+  const f = assetOrderFixture();
+  const paths = [];
+  const fakeFetch = async (url, init) => {
+    if (url.endsWith("/sync-asset")) paths.push(JSON.parse(init.body).path);
+    return { ok: true, status: 200 };
+  };
+  const r = await runner.syncProductFiles(assetOpts(f, fakeFetch));
+  assert.equal(r.ok, true);
+  assert.deepEqual(paths, [
+    ".studio/deliverables/dead-air-turbo.png",
+    ".studio/deliverables/dead-air-trigger-banner.png",
+    ".studio/deliverables/dead-air-gameplay-web.mp4",
+  ]);
+});
+
+test("an ERR_HTTP2_STREAM_ERROR on one MP4 retries it once, still uploads every PNG, then backs that MP4 off", async () => {
+  const f = assetOrderFixture();
+  // Push the MP4 to the front by size so a loop abort would have skipped both PNGs.
+  write(path.join(f.qa, ".studio", "deliverables", "dead-air-gameplay-web.mp4"), "M");
+  write(path.join(f.qa, ".studio", "deliverables", "zz-late.png"), "Z".repeat(3000));
+  const paths = [];
+  let sleeps = 0;
+  const streamErr = () => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("stream reset"), { code: "ERR_HTTP2_STREAM_ERROR" }) });
+  const fakeFetch = async (url, init) => {
+    if (!url.endsWith("/sync-asset")) return { ok: true, status: 200 };
+    const p = JSON.parse(init.body).path;
+    paths.push(p);
+    if (p.endsWith(".mp4")) throw streamErr();
+    return { ok: true, status: 200 };
+  };
+  const lines = [];
+  let clock = 1000000;
+  const opts = assetOpts(f, fakeFetch, { sleep: async (ms) => { assert.equal(ms, 300); sleeps++; }, log: (m) => lines.push(m), now: () => clock });
+  const r = await runner.syncProductFiles(opts);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.assets, { sent: 3, failed: 1, status: 200 });
+  assert.deepEqual(paths, [
+    ".studio/deliverables/dead-air-gameplay-web.mp4",
+    ".studio/deliverables/dead-air-gameplay-web.mp4",
+    ".studio/deliverables/dead-air-turbo.png",
+    ".studio/deliverables/dead-air-trigger-banner.png",
+    ".studio/deliverables/zz-late.png",
+  ]);
+  assert.equal(sleeps, 1);
+  assert.ok(lines.some((l) => l.includes("dead-air-gameplay-web.mp4 (qa)") && l.includes("ERR_HTTP2_STREAM_ERROR")));
+  assert.ok(lines.every((l) => !l.includes("rt_SECRET_TOKEN")));
+
+  // Within its 60s backoff the MP4 is not tried again; after it, it is, and a success clears the backoff.
+  paths.length = 0;
+  clock += 30000;
+  await runner.syncProductFiles(opts);
+  assert.deepEqual(paths, []);
+  clock += 31000;
+  const fine = async (url, init) => {
+    if (url.endsWith("/sync-asset")) paths.push(JSON.parse(init.body).path);
+    return { ok: true, status: 200 };
+  };
+  await runner.syncProductFiles({ ...opts, fetch: fine });
+  assert.deepEqual(paths, [".studio/deliverables/dead-air-gameplay-web.mp4"]);
+  assert.equal(opts.assetBackoff.size, 0);
+});
+
+test("backoff for a failing asset grows 60s, 120s, 300s and resets when the file changes", async () => {
+  const f = assetOrderFixture();
+  let clock = 0;
+  const fails = async (url, init) => {
+    if (url.endsWith("/sync-asset") && JSON.parse(init.body).path.endsWith(".mp4")) return { ok: false, status: 502, text: async () => "bad gateway" };
+    return { ok: true, status: 200 };
+  };
+  const opts = assetOpts(f, fails, { now: () => clock });
+  const key = "acme:qa:.studio/deliverables/dead-air-gameplay-web.mp4";
+  await runner.syncProductFiles(opts);
+  assert.equal(opts.assetBackoff.get(key).until, 60000);
+  clock = 60000;
+  await runner.syncProductFiles(opts);
+  assert.equal(opts.assetBackoff.get(key).until, 180000);
+  clock = 180000;
+  await runner.syncProductFiles(opts);
+  assert.equal(opts.assetBackoff.get(key).until, 480000);
+  clock = 480000;
+  await runner.syncProductFiles(opts);
+  assert.equal(opts.assetBackoff.get(key).until, 780000);
+  // A new version of the file is tried at once.
+  write(path.join(f.qa, ".studio", "deliverables", "dead-air-gameplay-web.mp4"), "new");
+  clock = 480001;
+  const seen = [];
+  await runner.syncProductFiles({ ...opts, fetch: async (url, init) => (url.endsWith("/sync-asset") && seen.push(JSON.parse(init.body).path), { ok: true, status: 200 }) });
+  assert.deepEqual(seen, [".studio/deliverables/dead-air-gameplay-web.mp4"]);
+});
+
+test("a 400 logs the file path, role and Neo's error without the token, retries once and carries on", async () => {
+  const f = assetOrderFixture();
+  const paths = [];
+  const fakeFetch = async (url, init) => {
+    if (!url.endsWith("/sync-asset")) return { ok: true, status: 200 };
+    const p = JSON.parse(init.body).path;
+    paths.push(p);
+    if (p.endsWith("trigger-banner.png"))
+      return { ok: false, status: 400, text: async () => JSON.stringify({ error: "path not allowed: rt_SECRET_TOKEN\n" + "x".repeat(400) }) };
+    return { ok: true, status: 200 };
+  };
+  const lines = [];
+  const r = await runner.syncProductFiles(assetOpts(f, fakeFetch, { log: (m) => lines.push(m) }));
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.assets, { sent: 2, failed: 1, status: 200 });
+  assert.deepEqual(paths, [
+    ".studio/deliverables/dead-air-turbo.png",
+    ".studio/deliverables/dead-air-trigger-banner.png",
+    ".studio/deliverables/dead-air-trigger-banner.png",
+    ".studio/deliverables/dead-air-gameplay-web.mp4",
+  ]);
+  const line = lines.find((l) => l.includes("answered 400"));
+  assert.ok(line, lines.join("\n"));
+  assert.match(line, /review asset \.studio\/deliverables\/dead-air-trigger-banner\.png \(qa\) answered 400: path not allowed: \[token\] x+;/);
+  assert.ok(lines.every((l) => !l.includes("rt_SECRET_TOKEN")));
+  assert.ok(line.length < 400);
+});
+
+test("a host that cannot be reached at all stops the asset pass; three network failures in a row do too", async () => {
+  const f = assetOrderFixture();
+  let n = 0;
+  const refused = async (url) => {
+    if (url.endsWith("/sync-asset")) {
+      n++;
+      throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+    }
+    return { ok: true, status: 200 };
+  };
+  const r = await runner.syncProductFiles(assetOpts(f, refused));
+  assert.equal(n, 1);
+  assert.equal(r.assets.reason, "network");
+
+  const g = assetOrderFixture();
+  write(path.join(g.qa, ".studio", "deliverables", "zz-fourth.png"), "F".repeat(60000));
+  n = 0;
+  const reset = async (url) => {
+    if (url.endsWith("/sync-asset")) {
+      n++;
+      throw Object.assign(new TypeError("fetch failed"), { cause: { code: "UND_ERR_SOCKET" } });
+    }
+    return { ok: true, status: 200 };
+  };
+  const r2 = await runner.syncProductFiles(assetOpts(g, reset));
+  assert.equal(n, 6); // three files, two tries each; the fourth is never tried
+  assert.equal(r2.assets.reason, "network");
+});
+
+test("studio-team review uploads smallest first and a 400 names the file and Neo's error, never the token", () => {
+  const f = teamFixture();
+  write(path.join(f.fe, "big.mp4"), "V".repeat(5000));
+  const r = runStudioTeam(["review", "--title", "t", "--videos", "big.mp4", "--screenshots", ".studio/deliverables/s3/hud.png"], {
+    home: f.home,
+    cwd: f.fe,
+    assetStatus: 400,
+    assetError: "bad path rt_SECRET_TOKEN",
+  });
+  assert.equal(r.code, 0, r.err);
+  const ups = r.calls.filter((c) => c.url.endsWith("/sync-asset")).map((c) => c.body.path);
+  assert.deepEqual(ups, [".studio/deliverables/s3/hud.png", ".studio/deliverables/s3/hud.png", "big.mp4", "big.mp4"]);
+  assert.match(r.err, /uploading \.studio\/deliverables\/s3\/hud\.png to Neo answered HTTP 400: bad path \[token\]/);
+  assert.match(r.err, /uploading big\.mp4 to Neo answered HTTP 400/);
+  assert.ok(r.calls.at(-1).url.endsWith("/api/lead/deliverables"));
+  assert.ok(!r.err.includes("rt_SECRET_TOKEN") && !r.out.includes("rt_SECRET_TOKEN"));
 });

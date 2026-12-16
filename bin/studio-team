@@ -327,6 +327,28 @@ const ASSET_MAX_COUNT = 60;
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,80}$/;
 const ROLE_RE = /^[a-z0-9][a-z0-9_-]{0,40}$/;
 
+const ASSET_RETRY_STATUS = new Set([400, 413, 502]);
+const ASSET_HOST_DOWN = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH"]);
+
+/** The short reason Neo gave ({ error } or plain text), at most 160 chars, one line, never the token. */
+async function assetErrorSnippet(res, token) {
+  let msg = "";
+  try {
+    msg = await res.text();
+  } catch {
+    return "";
+  }
+  try {
+    const j = JSON.parse(msg);
+    if (j && typeof j.error === "string") msg = j.error;
+    else if (j && j.error) msg = JSON.stringify(j.error);
+    else msg = "";
+  } catch {}
+  msg = String(msg).replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  if (token) msg = msg.split(token).join("[token]");
+  return msg.slice(0, 160);
+}
+
 /** A plain relative path of an allowed kind, normalised ("./a.png" -> "a.png"), or null (same rule as neo-runner). */
 function safeAssetPath(raw) {
   if (typeof raw !== "string") return null;
@@ -447,8 +469,10 @@ async function uploadReviewAssets(body) {
     result.skipped = rels.length;
     return result;
   }
+  const queue = [];
   for (const rel of rels.slice(0, ASSET_MAX_COUNT)) {
     let file = null;
+    let size = 0;
     for (const dir of [...new Set([root, cwd])]) {
       const f = nodePath.join(dir, rel);
       try {
@@ -461,6 +485,7 @@ async function uploadReviewAssets(body) {
           break;
         }
         file = f;
+        size = st.size;
         break;
       } catch {}
     }
@@ -473,6 +498,17 @@ async function uploadReviewAssets(body) {
       result.skipped++;
       continue;
     }
+    queue.push({ rel, file, size });
+  }
+  // Smallest first, so screenshots and docs never wait behind a big video.
+  queue.sort((a, b) => a.size - b.size);
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  let hostDown = null;
+  for (const { rel, file } of queue) {
+    if (hostDown) {
+      result.failed++;
+      continue;
+    }
     let buf;
     try {
       buf = fs.readFileSync(file);
@@ -482,23 +518,45 @@ async function uploadReviewAssets(body) {
       continue;
     }
     const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
-    try {
-      const res = await fetch(`${base}/api/runners/me/sync-asset`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${paired.token}` },
-        body: JSON.stringify({ slug: owner.slug, role: owner.role, path: rel, sha256, contentBase64: buf.toString("base64") }),
-        signal: AbortSignal.timeout(120000),
-      });
-      if (res.ok) result.sent++;
-      else {
-        result.failed++;
-        warn(`uploading ${rel} to Neo answered HTTP ${res.status}; the card may show it as missing (neo-runner retries files under .studio/deliverables).`);
+    const payload = JSON.stringify({ slug: owner.slug, role: owner.role, path: rel, sha256, contentBase64: buf.toString("base64") });
+    let outcome = null;
+    // One clean retry after a short pause for a stream reset or a 400/413/502, then on to the rest.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) await pause(300);
+      try {
+        const res = await fetch(`${base}/api/runners/me/sync-asset`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${paired.token}` },
+          body: payload,
+          signal: AbortSignal.timeout(120000),
+        });
+        if (res.ok) {
+          outcome = { ok: true };
+          break;
+        }
+        outcome = { status: res.status, error: await assetErrorSnippet(res, paired.token) };
+        if (!ASSET_RETRY_STATUS.has(res.status)) break;
+      } catch (err) {
+        const code = String((err && err.cause && err.cause.code) || (err && err.code) || (err && err.name) || "network error");
+        outcome = { net: code };
+        if (ASSET_HOST_DOWN.has(code)) {
+          hostDown = code;
+          break;
+        }
       }
-    } catch (err) {
-      result.failed++;
-      warn(`could not upload ${rel} to Neo (${(err && err.cause && err.cause.code) || (err && err.name) || "network error"}).`);
+    }
+    if (outcome && outcome.ok) {
+      result.sent++;
+      continue;
+    }
+    result.failed++;
+    if (outcome && outcome.status) {
+      warn(`uploading ${rel} to Neo answered HTTP ${outcome.status}${outcome.error ? `: ${outcome.error}` : ""}; the card may show it as missing (neo-runner retries files under .studio/deliverables).`);
+    } else {
+      warn(`could not upload ${rel} to Neo (${outcome ? outcome.net : "network error"}).`);
     }
   }
+  if (hostDown) warn(`Neo could not be reached (${hostDown}), so the remaining review files were not uploaded.`);
   if (rels.length > ASSET_MAX_COUNT) {
     warn(`only the first ${ASSET_MAX_COUNT} of ${rels.length} review files were uploaded.`);
     result.skipped += rels.length - ASSET_MAX_COUNT;
