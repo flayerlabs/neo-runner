@@ -149,6 +149,17 @@ card posted straight to Neo still gets its media.
 `--videos`, `--doc`, `--pen`) goes to Neo with this Mac's runner token before the card is posted. A file that is
 missing, outside the worktree or fails to upload is a warning on stderr; the card still goes.
 
+Files the founder uploads in Neo come the other way, pulled by the runner (Neo never pushes): CoS chat attachments
+(`.studio/cos-attachments/<uuid>.<ext>`) and Decision and Review references (`company-os/references/<file>`). Every
+15 seconds the runner asks Neo for the list and downloads what differs into the product's mapped repo, then copies it
+into every worktree of that product; a new agent's worktree gets the repo's copies before its first prompt. The runner
+checks every rule itself, whatever Neo sends: only those two flat folders and their exact name patterns, only safe
+kinds (images, video, PDF, docs, sheets, text, source files, pen, zip; never scripts, apps, installers, macro files),
+24 MB per attachment, 100 MB per reference, 100 downloads per pass, the SHA-256 checked before anything touches disk,
+only products this Mac already knows, never through a symlink, written `0600` (never executable) with an atomic
+rename. A `.zip` is never unpacked and nothing downloaded is ever run. A Neo without this feature (404) is skipped
+quietly.
+
 Before an agent starts, its folder (and the mapped repo it is a worktree of) is marked trusted for Claude Code
 (`projects.<folder>.hasTrustDialogAccepted` in `~/.claude.json`) or Codex (`trust_level = "trusted"` in the seat's
 `config.toml`), so a new worktree never waits on a trust prompt. Only that one key is added; a file that does not
@@ -166,7 +177,8 @@ brew services restart neo-runner
 ## Security and privacy
 
 **Network.** One outbound WebSocket over TLS to the Neo URL you paired with, one HTTPS request when you pair, and an
-HTTPS request to the same URL when a product file above changed (checked every 15 seconds).
+HTTPS request to the same URL when a product file above changed (checked every 15 seconds), and HTTPS requests to the
+same URL for the founder's uploads (listed every 15 seconds, downloaded only when one changed).
 neo-runner opens no listening port, so nothing on the internet or your network can connect to it.
 
 **What Neo can ask it to do.** Start, prompt, read, attach to and stop agent sessions in tmux, and nothing else.
