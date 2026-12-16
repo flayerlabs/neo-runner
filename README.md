@@ -133,14 +133,21 @@ merged into whatever is already there, never twice, and kept out of git through 
 Every 15 seconds the runner sends Neo the few small state files it shows for a product, only when one changed:
 `.studio/lead-queue.json` and `company-os/ROADMAP.md`, `DECISIONS.md`, `GOALS.md`, `CONTEXT.md` and `SPECS.md` (the
 newest copy across the mapped repo and the lead's worktree), and each role's `.studio/waiting-on-founder.json` and
-`.studio/review-ready.json`. It looks in mapped repos, their `<product>-<role>-wt` worktrees beside them, and
-`~/NeoWorkspaces/<product>/<role>`. Only those paths, regular files only (never a symlink), 256 KB at most. A signal
+`.studio/review-ready.json`. It looks in mapped repos, their `<product>-<role>-wt` (or `<repo>-<role>-wt`) worktrees
+beside them, `~/NeoWorkspaces/<product>/<role>`, and any other git worktree of a mapped repo whose folder or
+`agent/<role>` branch names its role (`git worktree list`, checked once a minute). Only those paths, regular files only (never a symlink), 256 KB at most. A signal
 file that is deleted is sent as cleared. Files go in batches of at most 32.
 
 Before a `.studio/review-ready.json` is sent, the files its card shows go up on their own: the paths in `screenshots`,
 `videos`, `concepts[].screens[].url`, `doc`, `document`, `penFile` and `files`. Only plain relative paths inside the
 worktree that wrote the card (no URL, no `..`), of kind png, jpg, jpeg, webp, gif, mp4, webm, md, txt or pen, regular
-files, 15 MB at most. A file goes again only when its SHA-256 changes.
+files, 15 MB at most. A file goes again only when its SHA-256 changes. The same goes for every such file under a
+worktree's `.studio/deliverables/` (three folders deep, 60 files per worktree, never `node_modules` or a symlink), so a
+card posted straight to Neo still gets its media.
+
+`studio-team review` does the same on the spot: on a Mac paired with a remote Neo, each file it names (`--screenshots`,
+`--videos`, `--doc`, `--pen`) goes to Neo with this Mac's runner token before the card is posted. A file that is
+missing, outside the worktree or fails to upload is a warning on stderr; the card still goes.
 
 Before an agent starts, its folder (and the mapped repo it is a worktree of) is marked trusted for Claude Code
 (`projects.<folder>.hasTrustDialogAccepted` in `~/.claude.json`) or Codex (`trust_level = "trusted"` in the seat's

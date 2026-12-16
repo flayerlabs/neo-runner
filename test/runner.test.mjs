@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.2");
+  assert.equal(runner.VERSION, "0.4.3");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.2");
+    assert.equal(r.out.trim(), "neo-runner 0.4.3");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.2/);
+  assert.match(r.out, /neo-runner 0\.4\.3/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -217,16 +217,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.2 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.3 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.2"/);
-  assert.match(text, /version "0\.4\.2"/);
+  assert.match(text, /tag: "v0\.4\.3"/);
+  assert.match(text, /version "0\.4\.3"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.2", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.3", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -1624,4 +1624,228 @@ test("a real tmux server recreates its unlinked socket on SIGUSR1", { skip: !fs.
       execFileSync("tmux", ["-S", sock, "kill-server"], { stdio: "pipe" });
     } catch {}
   }
+});
+
+// ------------------------------------------------------------------ 0.4.3: cards posted straight to Neo keep their media
+
+const STUDIO_TEAM = path.join(ROOT, "bin", "studio-team");
+
+/**
+ * Run bin/studio-team with a stand-in fetch (preloaded with --import) that records every call to a file and answers
+ * sync-asset with assetStatus and the deliverable POST with a card. No network, no real Neo.
+ */
+function runStudioTeam(args, { home, cwd, env = {}, assetStatus = 200 }) {
+  const dir = tmp("team-fetch");
+  const log = path.join(dir, "calls.jsonl");
+  const preload = path.join(dir, "fetch.mjs");
+  fs.writeFileSync(
+    preload,
+    `import fs from "node:fs";
+globalThis.fetch = async (url, init = {}) => {
+  fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ url: String(url), method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null }) + "\\n");
+  const reply = String(url).endsWith("/sync-asset")
+    ? { status: ${assetStatus}, body: { ok: ${assetStatus} < 300 } }
+    : { status: 201, body: { deliverable: { id: "dlv_test", title: "t", kind: "doc" } } };
+  return new Response(JSON.stringify(reply.body), { status: reply.status, headers: { "content-type": "application/json" } });
+};
+`
+  );
+  const r = spawnSync(process.execPath, ["--import", preload, STUDIO_TEAM, ...args], {
+    cwd,
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, HOME: home, STUDIO_LEAD_TOKEN: "lead_TOKEN", ...env },
+  });
+  const calls = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+  return { code: r.status, out: r.stdout, err: r.stderr, calls };
+}
+
+/** A paired Mac (remote Neo, runner token in ~/.neo-runner/token) with a mapped repo and its fe sibling worktree. */
+function teamFixture(base = "https://neo.example") {
+  const home = tmp("team-home");
+  const dev = path.join(home, "Development");
+  const repo = path.join(dev, "thebitcoinstrip");
+  const fe = path.join(dev, "thebitcoinstrip-fe-wt");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+  write(path.join(fe, ".git"), "gitdir: " + path.join(repo, ".git", "worktrees", "fe") + "\n");
+  write(path.join(home, ".neo-runner", "config.json"), JSON.stringify({ base, runnerId: "run_1", workspaceMap: { thebitcoinstrip: repo } }));
+  write(path.join(home, ".neo-runner", "token"), "rt_SECRET_TOKEN\n");
+  write(path.join(fe, ".studio", "deliverables", "s3", "hud.png"), "PNG-HUD");
+  write(path.join(fe, ".studio", "deliverables", "s3", "run.webm"), "WEBM-RUN");
+  write(path.join(fe, "docs", "notes.md"), "# notes");
+  return { home, dev, repo, fe };
+}
+
+test("studio-team review uploads --screenshots, --videos and --doc to sync-asset with the runner token before the card", () => {
+  const f = teamFixture();
+  const r = runStudioTeam(
+    ["review", "--title", "Stage 3 HUD", "--screenshots", ".studio/deliverables/s3/hud.png", "--videos", "./.studio/deliverables/s3/run.webm", "--doc", "docs/notes.md"],
+    { home: f.home, cwd: path.join(f.fe, "docs") }
+  );
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.err, "");
+  const urls = r.calls.map((c) => c.url);
+  assert.deepEqual(urls, [
+    "https://neo.example/api/runners/me/sync-asset",
+    "https://neo.example/api/runners/me/sync-asset",
+    "https://neo.example/api/runners/me/sync-asset",
+    "https://neo.example/api/lead/deliverables",
+  ]);
+  const ups = r.calls.slice(0, 3);
+  for (const c of ups) {
+    assert.equal(c.headers.authorization, "Bearer rt_SECRET_TOKEN");
+    assert.equal(c.method, "POST");
+  }
+  // Slug from workspaceMap, role from the sibling worktree's name; paths as the card names them, from the worktree root.
+  assert.deepEqual(
+    ups.map((c) => [c.body.slug, c.body.role, c.body.path, Buffer.from(c.body.contentBase64, "base64").toString(), c.body.sha256]),
+    [
+      ["thebitcoinstrip", "fe", ".studio/deliverables/s3/hud.png", "PNG-HUD", crypto.createHash("sha256").update("PNG-HUD").digest("hex")],
+      ["thebitcoinstrip", "fe", ".studio/deliverables/s3/run.webm", "WEBM-RUN", crypto.createHash("sha256").update("WEBM-RUN").digest("hex")],
+      ["thebitcoinstrip", "fe", "docs/notes.md", "# notes", crypto.createHash("sha256").update("# notes").digest("hex")],
+    ]
+  );
+  // The card itself goes with the lead token and never carries the runner token.
+  const card = r.calls[3];
+  assert.equal(card.headers["x-studio-lead-token"], "lead_TOKEN");
+  assert.ok(!JSON.stringify(card).includes("rt_SECRET_TOKEN"));
+  assert.deepEqual(card.body.screenshots, [".studio/deliverables/s3/hud.png"]);
+  assert.equal(card.body.docPath, "docs/notes.md");
+});
+
+test("studio-team review: STUDIO_PRODUCT_SLUG/STUDIO_ROLE win, a failed or missing upload warns without the token, the card still goes", () => {
+  const f = teamFixture();
+  const outside = path.join(f.home, "secret.png");
+  write(outside, "NOT YOURS");
+  fs.symlinkSync(outside, path.join(f.fe, "escape.png"));
+  write(path.join(f.fe, "big.png"), "");
+  fs.truncateSync(path.join(f.fe, "big.png"), 15 * 1024 * 1024 + 1);
+  const r = runStudioTeam(
+    ["review", "--title", "t", "--screenshots", ".studio/deliverables/s3/hud.png,escape.png,missing.png,../x.png,https://cdn/x.png,big.png", "--pen", "design.pen"],
+    { home: f.home, cwd: f.fe, env: { STUDIO_PRODUCT_SLUG: "bitcoin-strip", STUDIO_ROLE: "qa" }, assetStatus: 500 }
+  );
+  assert.equal(r.code, 0, r.err);
+  const ups = r.calls.filter((c) => c.url.endsWith("/sync-asset"));
+  assert.deepEqual(ups.map((c) => [c.body.slug, c.body.role, c.body.path]), [["bitcoin-strip", "qa", ".studio/deliverables/s3/hud.png"]]);
+  assert.ok(r.calls.at(-1).url.endsWith("/api/lead/deliverables"), "the card is posted even when an upload fails");
+  assert.match(r.err, /warning: uploading \.studio\/deliverables\/s3\/hud\.png to Neo answered HTTP 500/);
+  assert.match(r.err, /escape\.png is not a file in this worktree/);
+  assert.match(r.err, /missing\.png is not a file in this worktree/);
+  assert.match(r.err, /design\.pen is not a file in this worktree/);
+  assert.match(r.err, /big\.png is over 15 MB/);
+  assert.ok(!r.err.includes("rt_SECRET_TOKEN") && !r.out.includes("rt_SECRET_TOKEN"));
+});
+
+test("studio-team review uploads nothing to a loopback Neo or without a runner token, and reads config from the real home", () => {
+  for (const base of ["http://127.0.0.1:4310", "http://localhost:4310"]) {
+    const f = teamFixture(base);
+    const r = runStudioTeam(["review", "--title", "t", "--screenshots", ".studio/deliverables/s3/hud.png"], { home: f.home, cwd: f.fe });
+    assert.equal(r.code, 0, r.err);
+    assert.deepEqual(r.calls.map((c) => c.url), [base + "/api/lead/deliverables"]);
+  }
+  const f = teamFixture();
+  fs.rmSync(path.join(f.home, ".neo-runner", "token"));
+  const r = runStudioTeam(["review", "--title", "t", "--screenshots", ".studio/deliverables/s3/hud.png"], { home: f.home, cwd: f.fe });
+  assert.deepEqual(r.calls.map((c) => c.url.replace("https://neo.example", "")), ["/api/lead/deliverables"]);
+  // An older config carrying runnerToken still works.
+  const cfg = JSON.parse(fs.readFileSync(path.join(f.home, ".neo-runner", "config.json"), "utf8"));
+  write(path.join(f.home, ".neo-runner", "config.json"), JSON.stringify({ ...cfg, runnerToken: "rt_FROM_CONFIG" }));
+  const r2 = runStudioTeam(["review", "--title", "t", "--screenshots", ".studio/deliverables/s3/hud.png"], { home: f.home, cwd: f.fe });
+  assert.equal(r2.calls[0].headers.authorization, "Bearer rt_FROM_CONFIG");
+  // The source falls back to os.userInfo().homedir for a rotated seat's HOME.
+  const src = fs.readFileSync(STUDIO_TEAM, "utf8");
+  assert.match(src.slice(src.indexOf("function readRunnerConfig"), src.indexOf("function pairedNeoBase")), /os\.userInfo\(\)\.homedir/);
+});
+
+test("syncProductFiles finds .studio/deliverables/** in a sibling git worktree (thebitcoinstrip-fe-wt), SHA-256 deduped, no symlink or traversal", { skip: spawnSync("git", ["--version"]).status !== 0 }, async () => {
+  const top = tmp("wt-sync");
+  const dev = path.join(top, "Development");
+  const repo = path.join(dev, "thebitcoinstrip");
+  const root = path.join(top, "NeoWorkspaces");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: "pipe", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
+  git("init", "-q", "-b", "main");
+  write(path.join(repo, "README.md"), "x");
+  git("add", ".");
+  git("commit", "-q", "-m", "init");
+  const fe = path.join(dev, "thebitcoinstrip-fe-wt");
+  git("worktree", "add", "-q", "-b", "agent/fe", fe);
+  // A worktree elsewhere, named only by its agent/<role> branch: found through "git worktree list".
+  const engine = path.join(top, "elsewhere", "stage3");
+  git("worktree", "add", "-q", "-b", "agent/engine", engine);
+  // A worktree with no role in its name or branch: never guessed at.
+  git("worktree", "add", "-q", "-b", "scratch", path.join(top, "elsewhere", "scratch"));
+  // The slug differs from the repo's folder name, so the fe sibling is found only by the repo name or git.
+  const config = { base: "https://neo.example", workspaceMap: { "bitcoin-strip": repo } };
+
+  const ps = runner.productDirs(config, root);
+  const p = ps.find((x) => x.slug === "bitcoin-strip");
+  assert.deepEqual(p.roles.map((r) => [r.role, r.dir]).sort(), [["engine", fs.realpathSync(engine)], ["fe", fe]].sort());
+
+  write(path.join(fe, ".studio", "deliverables", "stage3", "hud.png"), "PNG-1");
+  write(path.join(fe, ".studio", "deliverables", "stage3", "clips", "run.mp4"), "MP4-1");
+  write(path.join(fe, ".studio", "deliverables", "stage3", "notes.md"), "# notes");
+  write(path.join(fe, ".studio", "deliverables", "stage3", "script.js"), "nope"); // not an asset kind
+  write(path.join(fe, ".studio", "deliverables", "a", "b", "c", "too-deep.png"), "deep"); // past depth 3
+  write(path.join(fe, ".studio", "deliverables", "node_modules", "x.png"), "nm");
+  const outside = path.join(top, "secret.png");
+  write(outside, "SECRET");
+  fs.symlinkSync(outside, path.join(fe, ".studio", "deliverables", "stage3", "leak.png"));
+  fs.symlinkSync(top, path.join(fe, ".studio", "deliverables", "linkdir"));
+  write(path.join(engine, ".studio", "deliverables", "e.webp"), "WEBP");
+
+  // Depth 3 under deliverables: a/b/c/too-deep.png (depth 4) is out; no node_modules, no symlinks, no .js.
+  assert.deepEqual(runner.listDeliverableAssets(fe), [".studio/deliverables/stage3/clips/run.mp4", ".studio/deliverables/stage3/hud.png", ".studio/deliverables/stage3/notes.md"]);
+
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body), auth: init.headers.authorization });
+    return { ok: true, status: 200 };
+  };
+  const assetSent = new Map();
+  const opts = { config, root, sent: new Map(), assetSent, token: "rt_TOKEN", fetch: fakeFetch, log: () => {}, logState: { last: null }, assetLogState: { last: null } };
+  const r = await runner.syncProductFiles(opts);
+  assert.equal(r.ok, true);
+  const ups = calls.filter((c) => c.url.endsWith("/sync-asset"));
+  assert.ok(ups.every((c) => c.auth === "Bearer rt_TOKEN"));
+  assert.deepEqual(ups.map((c) => [c.body.slug, c.body.role, c.body.path]).sort(), [
+    ["bitcoin-strip", "engine", ".studio/deliverables/e.webp"],
+    ["bitcoin-strip", "fe", ".studio/deliverables/stage3/clips/run.mp4"],
+    ["bitcoin-strip", "fe", ".studio/deliverables/stage3/hud.png"],
+    ["bitcoin-strip", "fe", ".studio/deliverables/stage3/notes.md"],
+  ]);
+  const hud = ups.find((c) => c.body.path.endsWith("hud.png")).body;
+  assert.equal(hud.sha256, crypto.createHash("sha256").update("PNG-1").digest("hex"));
+  assert.equal(Buffer.from(hud.contentBase64, "base64").toString(), "PNG-1");
+  assert.ok(!ups.some((c) => Buffer.from(c.body.contentBase64, "base64").toString() === "SECRET"));
+
+  // Unchanged: nothing goes again. Changed: only that file.
+  calls.length = 0;
+  await runner.syncProductFiles(opts);
+  assert.equal(calls.length, 0);
+  write(path.join(fe, ".studio", "deliverables", "stage3", "hud.png"), "PNG-2 changed");
+  await runner.syncProductFiles(opts);
+  assert.deepEqual(calls.map((c) => [c.body.role, c.body.path]), [["fe", ".studio/deliverables/stage3/hud.png"]]);
+
+  // A review-ready.json naming the same file does not upload it twice in one pass.
+  calls.length = 0;
+  write(path.join(fe, ".studio", "deliverables", "stage3", "hud.png"), "PNG-3");
+  write(path.join(fe, ".studio", "review-ready.json"), JSON.stringify({ screenshots: [".studio/deliverables/stage3/hud.png", "../../secret.png"] }));
+  await runner.syncProductFiles(opts);
+  assert.deepEqual(calls.filter((c) => c.url.endsWith("/sync-asset")).map((c) => c.body.path), [".studio/deliverables/stage3/hud.png"]);
+});
+
+test("listDeliverableAssets stops at 60 files, and a symlinked .studio or deliverables folder is never walked", () => {
+  const wt = tmp("deliv-cap");
+  for (let i = 0; i < 75; i++) write(path.join(wt, ".studio", "deliverables", "shots", "s" + String(i).padStart(3, "0") + ".png"), "p" + i);
+  const list = runner.listDeliverableAssets(wt);
+  assert.equal(list.length, runner.DELIVERABLES_MAX_FILES);
+  assert.equal(list[0], ".studio/deliverables/shots/s000.png");
+  const other = tmp("deliv-link");
+  fs.symlinkSync(path.join(wt, ".studio"), path.join(other, ".studio"));
+  assert.deepEqual(runner.listDeliverableAssets(other), []);
+  const third = tmp("deliv-link2");
+  fs.mkdirSync(path.join(third, ".studio"));
+  fs.symlinkSync(path.join(wt, ".studio", "deliverables"), path.join(third, ".studio", "deliverables"));
+  assert.deepEqual(runner.listDeliverableAssets(third), []);
 });

@@ -51,6 +51,7 @@ Founder review cards (things the founder must see, play or sign off):
                      [--kind game_poc|web_preview|design_pen|doc|diff] [--stage <label>] [--effect <what Approve does>]
                      [--judge "<rubric>"] [--screenshots a.png,b.png] [--videos clip.mp4,b.webm] [--doc <path.md>]
                      [--pen <file.pen>] [--experiment <expId>]                 (alias: submit; paths are relative to your worktree)
+  The files a card names (--screenshots, --videos, --doc, --pen) are uploaded to Neo before the card is posted.
   --judge (alias --judge-rubric) is WHAT THE FOUNDER SHOULD JUDGE: 2-4 short "• quality: what good looks like"
   lines, shown always-expanded above "If you approve". REQUIRED with --url or --kind game_poc: every playable
   build and every A/B pair says exactly what to evaluate. Blind A/B: name pairs and qualities, never which arm or
@@ -275,13 +276,13 @@ function isLoopbackUrl(url) {
   }
 }
 
-function pairedNeoBase() {
+/** ~/.neo-runner/config.json, from HOME first, then the OS user's real home (a rotated seat runs with its own HOME). */
+function readRunnerConfig() {
   const get = typeof process.getBuiltinModule === "function" ? process.getBuiltinModule : null;
   if (!get) return null;
   const fs = get("node:fs");
   const nodePath = get("node:path");
   const os = get("node:os");
-  // HOME first, then the OS user's real home: a rotated seat (agy, Gemini) runs with its own HOME.
   const realHome = (() => {
     try {
       return os.userInfo().homedir;
@@ -289,18 +290,220 @@ function pairedNeoBase() {
       return "";
     }
   })();
-  let config = null;
   for (const home of [...new Set([os.homedir(), realHome].filter(Boolean))]) {
+    let config;
     try {
       config = JSON.parse(fs.readFileSync(nodePath.join(home, ".neo-runner", "config.json"), "utf8"));
     } catch {
       continue;
     }
-    break;
+    if (!config || typeof config !== "object") continue;
+    // The runner keeps its token in ~/.neo-runner/token; an older config may carry it as runnerToken.
+    let token = "";
+    try {
+      token = fs.readFileSync(nodePath.join(home, ".neo-runner", "token"), "utf8").trim();
+    } catch {}
+    if (!token && typeof config.runnerToken === "string") token = config.runnerToken.trim();
+    return { config, token, home };
   }
-  if (!config) return null;
-  const b = config && typeof config.base === "string" ? config.base.trim() : "";
+  return null;
+}
+
+function pairedNeoBase() {
+  const r = readRunnerConfig();
+  const b = r && typeof r.config.base === "string" ? r.config.base.trim() : "";
   return /^https?:\/\/[^\s]+$/i.test(b) ? b.replace(/\/+$/, "") : null;
+}
+
+// ------------------------------------------------------------------ review card media
+// A card posted straight to a remote Neo names files in this worktree that Neo cannot read. Each one goes up first,
+// exactly as neo-runner sends them (POST <base>/api/runners/me/sync-asset, runner token), so the card never shows
+// broken images. Plain relative paths inside the worktree only, regular files (a symlink never leads out), allowed
+// kinds, 15 MB at most. A failed upload is a warning on stderr, never silent, and never holds the card back.
+
+const ASSET_MAX_BYTES = 15 * 1024 * 1024;
+const ASSET_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm", ".md", ".txt", ".pen"];
+const ASSET_MAX_COUNT = 60;
+const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,80}$/;
+const ROLE_RE = /^[a-z0-9][a-z0-9_-]{0,40}$/;
+
+/** A plain relative path of an allowed kind, normalised ("./a.png" -> "a.png"), or null (same rule as neo-runner). */
+function safeAssetPath(raw) {
+  if (typeof raw !== "string") return null;
+  let p = raw.trim();
+  if (!p || p.length > 512 || /[\u0000-\u001f\\]/.test(p)) return null;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(p)) return null;
+  if (p.startsWith("/") || p.startsWith("~")) return null;
+  while (p.startsWith("./")) p = p.slice(2);
+  const parts = p.split("/");
+  if (parts.some((s) => s === "" || s === "." || s === ".." || s === ".git")) return null;
+  const dot = p.lastIndexOf(".");
+  if (dot < 0 || !ASSET_EXTENSIONS.includes(p.slice(dot).toLowerCase())) return null;
+  return p;
+}
+
+/** Every asset a review body names, deduped: screenshots, videos, concept screens, doc, pen. */
+function reviewAssetPaths(body) {
+  const raw = [];
+  const strings = (v) => (typeof v === "string" ? [v] : Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
+  raw.push(...strings(body.screenshots), ...strings(body.videos));
+  const concepts = body.conceptReview && Array.isArray(body.conceptReview.concepts) ? body.conceptReview.concepts : Array.isArray(body.concepts) ? body.concepts : [];
+  for (const c of concepts) {
+    if (c && typeof c === "object" && Array.isArray(c.screens)) for (const s of c.screens) if (s && typeof s.url === "string") raw.push(s.url);
+  }
+  raw.push(...strings(body.docPath), ...strings(body.penFile));
+  const out = [];
+  for (const r of raw) {
+    const p = safeAssetPath(r);
+    if (p && !out.includes(p)) out.push(p);
+  }
+  return out;
+}
+
+/** The worktree root: the nearest folder at or above cwd holding .git, else cwd. */
+function worktreeRoot(fs, nodePath, cwd) {
+  let d = cwd;
+  for (;;) {
+    if (fs.existsSync(nodePath.join(d, ".git"))) return d;
+    const up = nodePath.dirname(d);
+    if (up === d) return cwd;
+    d = up;
+  }
+}
+
+/**
+ * The product and role this worktree works for: STUDIO_PRODUCT_SLUG / STUDIO_ROLE first, else from the folder:
+ * ~/NeoWorkspaces/<slug>/<role>, a mapped repo (workspaceMap; role null) or its sibling <slug|repo>-<role>-wt.
+ */
+function assetOwner(fs, nodePath, config, home, root) {
+  const real = (p) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  const envSlug = String(process.env.STUDIO_PRODUCT_SLUG || "").trim().toLowerCase();
+  const envRole = String(process.env.STUDIO_ROLE || "").trim().toLowerCase();
+  let slug = SLUG_RE.test(envSlug) ? envSlug : null;
+  let role = ROLE_RE.test(envRole) ? envRole : null;
+  const dir = real(root);
+  let fromDir = null;
+  const ws = real(nodePath.join(home, "NeoWorkspaces"));
+  const rel = nodePath.relative(ws, dir);
+  if (rel && !rel.startsWith("..") && !nodePath.isAbsolute(rel)) {
+    const [s, r] = rel.split(nodePath.sep);
+    if (SLUG_RE.test(s)) fromDir = { slug: s, role: r && ROLE_RE.test(r) ? r : null };
+  }
+  const map = config && typeof config.workspaceMap === "object" && config.workspaceMap ? config.workspaceMap : {};
+  for (const [s, raw] of Object.entries(map)) {
+    if (fromDir || !SLUG_RE.test(s) || typeof raw !== "string" || !nodePath.isAbsolute(raw)) continue;
+    const repo = real(raw);
+    const inRepo = nodePath.relative(repo, dir);
+    if (inRepo === "" || (!inRepo.startsWith("..") && !nodePath.isAbsolute(inRepo))) {
+      fromDir = { slug: s, role: null };
+      break;
+    }
+    if (nodePath.dirname(dir) !== nodePath.dirname(repo)) continue;
+    const base = nodePath.basename(dir);
+    for (const n of new Set([s, nodePath.basename(repo)])) {
+      if (base.startsWith(n + "-") && base.endsWith("-wt")) {
+        const r = base.slice(n.length + 1, -3);
+        if (ROLE_RE.test(r)) {
+          fromDir = { slug: s, role: r };
+          break;
+        }
+      }
+    }
+  }
+  if (!slug && fromDir) slug = fromDir.slug;
+  if (!role && fromDir && fromDir.slug === slug) role = fromDir.role;
+  return slug ? { slug, role } : null;
+}
+
+/**
+ * Upload every local file a review body names to the paired remote Neo, before the card is posted. Does nothing
+ * with no pairing, no runner token, or a loopback Neo (a local daemon reads the worktree itself). Never throws, never
+ * prints the token. Returns { sent, failed, skipped }.
+ */
+async function uploadReviewAssets(body) {
+  const result = { sent: 0, failed: 0, skipped: 0 };
+  const rels = reviewAssetPaths(body);
+  if (!rels.length) return result;
+  const paired = readRunnerConfig();
+  if (!paired) return result;
+  const base = typeof paired.config.base === "string" ? paired.config.base.trim().replace(/\/+$/, "") : "";
+  if (!/^https?:\/\/[^\s]+$/i.test(base) || isLoopbackUrl(base) || !paired.token) return result;
+  const get = process.getBuiltinModule;
+  const fs = get("node:fs");
+  const nodePath = get("node:path");
+  const crypto = get("node:crypto");
+  const warn = (m) => process.stderr.write(`studio-team: warning: ${m}\n`);
+  const cwd = process.cwd();
+  const root = worktreeRoot(fs, nodePath, cwd);
+  const owner = assetOwner(fs, nodePath, paired.config, paired.home, root);
+  if (!owner) {
+    warn(`could not tell which product this folder belongs to, so ${rels.length} review file(s) were not uploaded; the card may show broken media. Set STUDIO_PRODUCT_SLUG or run this inside the product's worktree.`);
+    result.skipped = rels.length;
+    return result;
+  }
+  for (const rel of rels.slice(0, ASSET_MAX_COUNT)) {
+    let file = null;
+    for (const dir of [...new Set([root, cwd])]) {
+      const f = nodePath.join(dir, rel);
+      try {
+        const st = fs.lstatSync(f);
+        if (!st.isFile()) continue;
+        if (!nodePath.relative(fs.realpathSync(dir), fs.realpathSync(f)).split(nodePath.sep).every((s) => s !== "..")) continue;
+        if (st.size > ASSET_MAX_BYTES) {
+          warn(`${rel} is over 15 MB and was not uploaded.`);
+          file = "skip";
+          break;
+        }
+        file = f;
+        break;
+      } catch {}
+    }
+    if (file === "skip") {
+      result.skipped++;
+      continue;
+    }
+    if (!file) {
+      warn(`${rel} is not a file in this worktree (${root}); the card will show it as missing.`);
+      result.skipped++;
+      continue;
+    }
+    let buf;
+    try {
+      buf = fs.readFileSync(file);
+    } catch (err) {
+      warn(`could not read ${rel} (${err.code || err.message}).`);
+      result.failed++;
+      continue;
+    }
+    const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+    try {
+      const res = await fetch(`${base}/api/runners/me/sync-asset`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${paired.token}` },
+        body: JSON.stringify({ slug: owner.slug, role: owner.role, path: rel, sha256, contentBase64: buf.toString("base64") }),
+        signal: AbortSignal.timeout(120000),
+      });
+      if (res.ok) result.sent++;
+      else {
+        result.failed++;
+        warn(`uploading ${rel} to Neo answered HTTP ${res.status}; the card may show it as missing (neo-runner retries files under .studio/deliverables).`);
+      }
+    } catch (err) {
+      result.failed++;
+      warn(`could not upload ${rel} to Neo (${(err && err.cause && err.cause.code) || (err && err.name) || "network error"}).`);
+    }
+  }
+  if (rels.length > ASSET_MAX_COUNT) {
+    warn(`only the first ${ASSET_MAX_COUNT} of ${rels.length} review files were uploaded.`);
+    result.skipped += rels.length - ASSET_MAX_COUNT;
+  }
+  return result;
 }
 
 function daemonBase() {
@@ -554,7 +757,11 @@ async function main() {
     case "review":
     case "submit": {
       if (rest.length > 0) die(`review takes flags only; put the title in --title "...".`, EXIT.usage);
-      out(await api("POST", "/deliverables", await reviewBody(flags)), (d) => {
+      const body = await reviewBody(flags);
+      // The card's media goes up to Neo first, so the card never lands with broken images.
+      // (Only when the card can be posted at all: without the lead token api() stops below.)
+      if (process.env.STUDIO_LEAD_TOKEN) await uploadReviewAssets(body);
+      out(await api("POST", "/deliverables", body), (d) => {
         const c = d.deliverable;
         console.log(`review card ${c.id} is in the founder's Ready for Review queue: "${c.title}" (${c.kind})`);
         if (c.judgeRubric) console.log(`what to judge:\n${c.judgeRubric}`);
