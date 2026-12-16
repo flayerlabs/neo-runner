@@ -135,7 +135,17 @@ Every 15 seconds the runner sends Neo the few small state files it shows for a p
 newest copy across the mapped repo and the lead's worktree), and each role's `.studio/waiting-on-founder.json` and
 `.studio/review-ready.json`. It looks in mapped repos, their `<product>-<role>-wt` worktrees beside them, and
 `~/NeoWorkspaces/<product>/<role>`. Only those paths, regular files only (never a symlink), 256 KB at most. A signal
-file that is deleted is sent as cleared.
+file that is deleted is sent as cleared. Files go in batches of at most 32.
+
+Before a `.studio/review-ready.json` is sent, the files its card shows go up on their own: the paths in `screenshots`,
+`videos`, `concepts[].screens[].url`, `doc`, `document`, `penFile` and `files`. Only plain relative paths inside the
+worktree that wrote the card (no URL, no `..`), of kind png, jpg, jpeg, webp, gif, mp4, webm, md, txt or pen, regular
+files, 15 MB at most. A file goes again only when its SHA-256 changes.
+
+Before an agent starts, its folder (and the mapped repo it is a worktree of) is marked trusted for Claude Code
+(`projects.<folder>.hasTrustDialogAccepted` in `~/.claude.json`) or Codex (`trust_level = "trusted"` in the seat's
+`config.toml`), so a new worktree never waits on a trust prompt. Only that one key is added; a file that does not
+parse is left alone, and a `trust_level` you set yourself is kept.
 
 ## Updates
 

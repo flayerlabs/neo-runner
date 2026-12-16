@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.1");
+  assert.equal(runner.VERSION, "0.4.2");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.1");
+    assert.equal(r.out.trim(), "neo-runner 0.4.2");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.1/);
+  assert.match(r.out, /neo-runner 0\.4\.2/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -217,16 +217,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.1 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.2 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.1"/);
-  assert.match(text, /version "0\.4\.1"/);
+  assert.match(text, /tag: "v0\.4\.2"/);
+  assert.match(text, /version "0\.4\.2"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.1", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.2", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -1353,4 +1353,193 @@ test("seat CLI prints the no-op line for a duplicate and exits 0", () => {
   assert.match(add, /if \(r\.duplicate\)/);
   assert.ok(add.includes('"Already added as \\"" + r.duplicate.label + "\\" (" + r.duplicate.source + "); no duplicate seat created."'));
   assert.ok(!/process\.exit\(/.test(add.slice(add.indexOf("if (r.duplicate)"))), "a duplicate is not an error exit");
+});
+
+// ------------------------------------------------------------------ 0.4.2: review card assets, batching, folder trust
+
+test("extractDeliverableAssets: screenshots, videos, local concept screens and docs; never a URL, .. or an odd kind", () => {
+  const card = {
+    screenshots: ["shots/a.png", "./shots/b.JPG", "/etc/passwd.png", "../up.png", "shots/a.png", 7],
+    videos: "clips/run.mp4",
+    concepts: [{ screens: [{ url: "https://cdn.example/x.png" }, { url: "concepts/c1.webp" }, { url: "http://x/y.gif" }, {}] }, null, { screens: "no" }],
+    doc: "docs/brief.md",
+    document: ["notes.txt", "data:image/png;base64,AAA"],
+    penFile: "design/app.pen",
+    files: ["secrets.env", ".git/config.txt", "ok.gif", "a/../b.png", "C:\\x.png"],
+  };
+  assert.deepEqual(runner.extractDeliverableAssets(card), [
+    "shots/a.png",
+    "shots/b.JPG",
+    "clips/run.mp4",
+    "concepts/c1.webp",
+    "docs/brief.md",
+    "notes.txt",
+    "design/app.pen",
+    "ok.gif",
+  ]);
+  assert.deepEqual(runner.extractDeliverableAssets(null), []);
+  assert.deepEqual(runner.extractDeliverableAssets(["a.png"]), []);
+});
+
+test("syncProductFiles uploads a card's PNG and MP4 before the card itself, deduped by SHA-256", async () => {
+  const f = syncFixture();
+  const qa = path.join(f.dev, "acme-qa-wt");
+  const outside = path.join(f.top, "outside.png");
+  write(outside, "not yours");
+  write(path.join(qa, "shots", "home.png"), "PNG-1");
+  write(path.join(qa, "clips", "run.mp4"), "MP4-1");
+  fs.mkdirSync(path.join(qa, "links"));
+  fs.symlinkSync(outside, path.join(qa, "links", "escape.png"));
+  writeAged(
+    path.join(qa, ".studio", "review-ready.json"),
+    JSON.stringify({ screenshots: ["shots/home.png", "shots/missing.png", "links/escape.png"], videos: ["./clips/run.mp4"], concepts: [{ screens: [{ url: "https://x/y.png" }] }] }),
+    1
+  );
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body), auth: init.headers.authorization });
+    return { ok: true, status: 200 };
+  };
+  const sent = new Map();
+  const assetSent = new Map();
+  const opts = { config: f.config, root: f.root, sent, assetSent, token: "rt_TOKEN", fetch: fakeFetch, log: () => {}, logState: { last: null }, assetLogState: { last: null } };
+
+  const r = await runner.syncProductFiles(opts);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.assets, { sent: 2, failed: 0, status: 200 });
+  const urls = calls.map((c) => c.url.replace("https://neo.example", ""));
+  assert.deepEqual(urls, ["/api/runners/me/sync-asset", "/api/runners/me/sync-asset", "/api/runners/me/sync-files"]);
+  assert.ok(calls.every((c) => c.auth === "Bearer rt_TOKEN"));
+  const up = calls.slice(0, 2).map((c) => c.body);
+  assert.deepEqual(up.map((b) => [b.slug, b.role, b.path, Buffer.from(b.contentBase64, "base64").toString()]), [
+    ["acme", "qa", "shots/home.png", "PNG-1"],
+    ["acme", "qa", "clips/run.mp4", "MP4-1"],
+  ]);
+  assert.deepEqual(calls[2].body.files.map((x) => x.path), [".studio/review-ready.json"]);
+  assert.equal(assetSent.get("acme:qa:shots/home.png"), crypto.createHash("sha256").update("PNG-1").digest("hex"));
+
+  // Nothing changed: no call at all.
+  calls.length = 0;
+  await runner.syncProductFiles(opts);
+  assert.equal(calls.length, 0);
+
+  // Only the changed PNG goes again; the card is unchanged so it does not.
+  write(path.join(qa, "shots", "home.png"), "PNG-2 bigger");
+  await runner.syncProductFiles(opts);
+  assert.deepEqual(calls.map((c) => [c.url.endsWith("sync-asset"), c.body.path]), [[true, "shots/home.png"]]);
+
+  // A 404 for assets is non-fatal: the card still goes, the asset is retried next cycle.
+  calls.length = 0;
+  write(path.join(qa, "clips", "run.mp4"), "MP4-2");
+  writeAged(path.join(qa, ".studio", "review-ready.json"), JSON.stringify({ videos: ["clips/run.mp4"] }), 0);
+  const notYet = async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) });
+    return url.endsWith("sync-asset") ? { ok: false, status: 404 } : { ok: true, status: 200 };
+  };
+  const r404 = await runner.syncProductFiles({ ...opts, fetch: notYet });
+  assert.equal(r404.ok, true);
+  assert.deepEqual(calls.map((c) => c.url.endsWith("sync-asset")), [true, false]);
+  assert.notEqual(assetSent.get("acme:qa:clips/run.mp4"), crypto.createHash("sha256").update("MP4-2").digest("hex"));
+  calls.length = 0;
+  await runner.syncProductFiles(opts);
+  assert.deepEqual(calls.map((c) => c.body.path), ["clips/run.mp4"]);
+});
+
+test("syncProductFiles sends more than 32 files as batches of at most 32, marking each batch as it lands", async () => {
+  const f = syncFixture();
+  const roles = [];
+  for (let i = 0; i < 70; i++) {
+    const dir = path.join(f.root, "acme", "r" + i);
+    writeAged(path.join(dir, ".studio", "waiting-on-founder.json"), '{"i":' + i + "}", 1);
+    roles.push(dir);
+  }
+  const sizes = [];
+  let fail = false;
+  const fakeFetch = async (url, init) => {
+    const n = JSON.parse(init.body).files.length;
+    sizes.push(n);
+    if (fail && sizes.length === 2) return { ok: false, status: 500 };
+    return { ok: true, status: 200 };
+  };
+  const sent = new Map();
+  const opts = { config: f.config, root: f.root, sent, assetSent: new Map(), token: "t", fetch: fakeFetch, log: () => {}, logState: { last: null } };
+  const r = await runner.syncProductFiles(opts);
+  assert.equal(runner.SYNC_BATCH_FILES, 32);
+  assert.deepEqual(sizes, [32, 32, 6]);
+  assert.deepEqual(r, { ok: true, sent: 70, status: 200 });
+
+  // A failed second batch: the first stays marked, only the rest goes next time.
+  for (const dir of roles) writeAged(path.join(dir, ".studio", "waiting-on-founder.json"), '{"v":2}', 0);
+  sizes.length = 0;
+  fail = true;
+  const partial = await runner.syncProductFiles(opts);
+  assert.deepEqual(partial, { ok: false, sent: 32, status: 500 });
+  fail = false;
+  sizes.length = 0;
+  await runner.syncProductFiles(opts);
+  assert.deepEqual(sizes, [32, 6]);
+});
+
+test("preTrustWorktree marks the worktree and repo trusted in ~/.claude.json, keeping every other key, idempotently", () => {
+  const home = tmp("trust-home");
+  const seatHome = tmp("trust-seat");
+  const file = path.join(home, ".claude.json");
+  write(file, JSON.stringify({ numStartups: 9, oauthAccount: { emailAddress: "x" }, projects: { "/other": { allowedTools: ["Bash"] }, "/wt": { history: [1], hasTrustDialogAccepted: false } } }));
+  fs.chmodSync(file, 0o600);
+  const r = runner.preTrustWorktree("claude", "/wt", { repoRoot: "/repo", home, env: { HOME: seatHome } });
+  assert.equal(r.status, "updated");
+  const d = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(d.numStartups, 9);
+  assert.deepEqual(d.oauthAccount, { emailAddress: "x" });
+  assert.deepEqual(d.projects["/other"], { allowedTools: ["Bash"] });
+  assert.deepEqual(d.projects["/wt"], { history: [1], hasTrustDialogAccepted: true });
+  assert.deepEqual(d.projects["/repo"], { hasTrustDialogAccepted: true });
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  // The seat's own HOME gets it too.
+  assert.equal(JSON.parse(fs.readFileSync(path.join(seatHome, ".claude.json"), "utf8")).projects["/wt"].hasTrustDialogAccepted, true);
+  // Twice: nothing to write.
+  const before = fs.readFileSync(file, "utf8");
+  assert.equal(runner.preTrustWorktree("claude", "/wt", { repoRoot: "/repo", home, env: { HOME: seatHome } }).status, "present");
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+  // A broken file is never touched, and nothing throws.
+  write(file, "{ not json");
+  assert.equal(runner.preTrustWorktree("claude", "/wt", { home }).status, "skipped");
+  assert.equal(fs.readFileSync(file, "utf8"), "{ not json");
+  assert.equal(runner.preTrustWorktree("agy", "/wt", { home }).status, "skipped");
+});
+
+test("preTrustWorktree adds [projects.\"<dir>\"] trust_level to Codex config.toml once, in the seat's CODEX_HOME", () => {
+  const home = tmp("trust-codex");
+  const seat = tmp("trust-codex-seat");
+  const seatFile = path.join(seat, "config.toml");
+  write(seatFile, 'model = "gpt-5"\n\n[projects."/repo"]\n# kept\n\n[mcp_servers.x]\ncommand = "y"\n');
+  const r = runner.preTrustWorktree("codex", "/wt", { repoRoot: "/repo", home, env: { CODEX_HOME: seat } });
+  assert.equal(r.status, "updated");
+  assert.deepEqual(r.files.map((x) => x.file), [seatFile]);
+  assert.ok(!fs.existsSync(path.join(home, ".codex", "config.toml")));
+  const text = fs.readFileSync(seatFile, "utf8");
+  assert.equal(text.match(/\[projects\."\/repo"\]/g).length, 1);
+  assert.equal(text.match(/\[projects\."\/wt"\]/g).length, 1);
+  assert.match(text, /\[projects\."\/repo"\]\ntrust_level = "trusted"\n# kept/);
+  assert.match(text, /\[projects\."\/wt"\]\ntrust_level = "trusted"\n$/);
+  assert.match(text, /^model = "gpt-5"\n/);
+  assert.match(text, /\[mcp_servers\.x\]\ncommand = "y"/);
+  // Idempotent.
+  assert.equal(runner.preTrustWorktree("codex", "/wt", { repoRoot: "/repo", home, env: { CODEX_HOME: seat } }).status, "present");
+  assert.equal(fs.readFileSync(seatFile, "utf8"), text);
+  // No seat: ~/.codex/config.toml, created. An owner's explicit trust_level is kept.
+  write(path.join(home, ".codex", "config.toml"), "[projects.'/wt']\ntrust_level = \"untrusted\"\n");
+  assert.equal(runner.preTrustWorktree("codex", "/wt", { home }).status, "present");
+  assert.equal(runner.preTrustWorktree("codex", "/new", { home }).status, "updated");
+  const own = fs.readFileSync(path.join(home, ".codex", "config.toml"), "utf8");
+  assert.match(own, /trust_level = "untrusted"/);
+  assert.match(own, /\[projects\."\/new"\]\ntrust_level = "trusted"/);
+});
+
+test("setupSession pre-trusts the folder after the seat is applied and before the pane starts", () => {
+  const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
+  const body = src.slice(src.indexOf("async function setupSession"), src.indexOf("function settle("));
+  const trust = body.indexOf("preTrustWorktree(cli.name, cwd,");
+  assert.ok(trust > body.indexOf("await applySeatEnv("));
+  assert.ok(trust < body.indexOf('"respawn-pane"'));
 });
