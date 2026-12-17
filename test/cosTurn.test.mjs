@@ -145,12 +145,20 @@ test("claude runs read-only with fixed flags, the prompt on stdin, and returns {
   const c = f.calls[0];
   assert.equal(c.bin, "/fake/bin/claude");
   assert.deepEqual(c.args, [
-    "-p", "--output-format", "json", "--permission-mode", "plan", "--no-session-persistence", "--max-turns", "3",
+    "-p", "--output-format", "json", "--no-session-persistence", "--max-turns", "3",
     "--tools", "Read,Grep,Glob", "--strict-mcp-config",
+    "--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch",
     "--model", "claude-opus-4-6",
     "--append-system-prompt", "You are the Chief of Staff.",
   ]);
   assert.ok(!c.args.includes(prompt), "the prompt never goes on argv");
+  // 0.4.13: plan mode's built-in prompt overrode the Chief of Staff's and made it refuse to emit action tags.
+  assert.ok(!c.args.includes("--permission-mode"), "never --permission-mode");
+  assert.ok(!c.args.includes("plan"), "never plan mode");
+  const after = (flag) => c.args[c.args.indexOf(flag) + 1];
+  assert.equal(after("--tools"), "Read,Grep,Glob");
+  assert.ok(c.args.includes("--strict-mcp-config"));
+  assert.ok(c.args.includes("--no-session-persistence"));
   assert.equal(c.stdin, prompt);
   assert.equal(c.opts.shell, false);
   assert.equal(c.opts.env.CLAUDE_CODE_OAUTH_TOKEN, tokenFor("alpha"));

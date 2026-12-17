@@ -180,9 +180,11 @@ Neo's Chief of Staff can run a turn on this Mac (the `runCosTurn` request), on t
 server. Neo sends the prompt, an optional system prompt, a model name, the product and a timeout; everything else is
 fixed here:
 
-- Claude runs read-only: `claude -p --output-format json --permission-mode plan --no-session-persistence --max-turns N
-  --tools Read,Grep,Glob --strict-mcp-config`, the prompt on stdin (never on a command line), in the product's mapped
-  folder (else `~/NeoWorkspaces/<slug>`, else `~/NeoWorkspaces`). Nothing is saved.
+- Claude runs read-only: `claude -p --output-format json --no-session-persistence --max-turns N
+  --tools Read,Grep,Glob --strict-mcp-config --disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch`, the
+  prompt on stdin (never on a command line), in the product's mapped
+  folder (else `~/NeoWorkspaces/<slug>`, else `~/NeoWorkspaces`). Nothing is saved. No `--permission-mode plan`:
+  Claude Code's plan-mode prompt overrides the Chief of Staff's own and stops it emitting action tags (fixed in 0.4.13).
 - An open seat is picked the same way as for agents; on a usage limit the turn moves to the next open seat (up to 4).
   API keys in the runner's environment are never passed on, so turns use subscription logins. Neo is told only a hashed
   seat reference, never the seat's label.
