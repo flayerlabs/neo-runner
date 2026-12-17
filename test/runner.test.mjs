@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.11");
+  assert.equal(runner.VERSION, "0.4.12");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.11");
+    assert.equal(r.out.trim(), "neo-runner 0.4.12");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.11/);
+  assert.match(r.out, /neo-runner 0\.4\.12/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -196,7 +196,7 @@ test("token usage sums numbers per product slug, and never carries prompts, text
 
 test("the hello payload carries the version, and no hostname or ComputerName lookup exists", () => {
   const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
-  assert.match(src, /type: "hello", metrics: metrics\(\), protocol: PROTOCOL, version: VERSION/);
+  assert.match(src, /type: "hello", metrics: cachedMetrics\(\), protocol: PROTOCOL, version: VERSION/);
   assert.ok(!/os\.hostname\(/.test(src), "os.hostname() must not be used");
   assert.ok(!/ComputerName|LocalHostName/.test(src), "scutil names must not be read");
 });
@@ -217,16 +217,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.11 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.12 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.11"/);
-  assert.match(text, /version "0\.4\.11"/);
+  assert.match(text, /tag: "v0\.4\.12"/);
+  assert.match(text, /version "0\.4\.12"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.11", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.12", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -639,7 +639,7 @@ test("setupSession picks a seat for claude, codex and agy, applies it, and keeps
   assert.match(body, /await applySeatEnv\(name, seat \? seat\.env : null, \{ before: lines \}\)/);
   assert.ok(body.indexOf("applySeatEnv") < body.indexOf("respawn-pane"), "the seat env is set before the pane starts");
   assert.ok(!/console\.|seat\.label/.test(body), "setupSession must not log or return the seat");
-  assert.match(src, /async killSession\(p\) \{[\s\S]{0,200}?releaseLocalSeat\(p\.tmuxSessionName\)/);
+  assert.match(src, /async killSession\(p, deps = \{\}\) \{[\s\S]{0,200}?releaseLocalSeat\(p\.tmuxSessionName\)/);
   for (const k of ["CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME", "HOME"]) assert.throws(() => runner.cleanSecretEnv({ [k]: "x" }), runner.Refused);
   assert.throws(() => runner.sessionEnv({ sessionId: "s", productId: "p", productSlug: "x", role: "r", profile: { id: "claude" }, secretEnv: { CLAUDE_CODE_OAUTH_TOKEN: "x" } }, {}), runner.Refused);
 });
@@ -955,7 +955,7 @@ test("syncProductFiles posts only changes with the runner token, and retries aft
 
 test("run() starts the file sync, and the heartbeat never waits on it", () => {
   const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
-  assert.match(src, /connect\(\);\n  startFileSync\(\);\n  startTmuxSocketGuard\(\);\n\}/);
+  assert.match(src, /startMetricsLoop\(\)\.finally\(connect\);\n  startFileSync\(\);\n  startTmuxSocketGuard\(\);\n\}/);
   assert.equal(runner.SYNC_INTERVAL_MS, 15000);
   const body = src.slice(src.indexOf("function startFileSync"), src.indexOf("function arg(argv"));
   assert.match(body, /if \(syncRunning\) return;/);
@@ -2098,15 +2098,17 @@ test("killSession with removeWorktree removes an ephemeral worker's worktree and
 const wt = await r.workspaceFor("space", "engine-w-dead-air", config);
 const kill = (role, extra = {}) => r.handlers.killSession({ tmuxSessionName: "studio__space__" + role, removeWorktree: true, slug: "space", role, ...extra });
 const first = await kill("engine-w-dead-air");
+await r.settleWorktreeRemovals();
 const again = await kill("engine-w-dead-air");
+await r.settleWorktreeRemovals();
 process.stdout.write(JSON.stringify({ wt, first, again }));`
   );
   const target = path.join(root, "space", "engine-w-dead-air");
   assert.equal(out.wt, target);
   assert.equal(out.first.killed, true);
-  assert.equal(out.first.worktree.removed, true);
-  assert.equal(out.first.worktree.branchDeleted, true);
-  assert.equal(out.again.worktree.removed, false, "a folder already gone is fine");
+  assert.equal(out.first.worktree.removing, true, "the removal runs in the background");
+  assert.equal(out.first.worktree.target, target);
+  assert.equal(out.again.killed, true, "a folder already gone is fine");
   assert.ok(!out.again.worktree.refused);
   assert.ok(!fs.existsSync(target));
   assert.ok(fs.existsSync(path.join(repo, "README.md")), "the mapped repo is untouched");
@@ -2125,10 +2127,10 @@ fs.writeFileSync(wt + "/hud.js", "x");
 execFileSync("git", ["-C", wt, "add", "."]);
 execFileSync("git", ["-C", wt, "commit", "-q", "-m", "hud"]);
 const res = await r.handlers.killSession({ tmuxSessionName: "studio__space__fe-w-hud", removeWorktree: true, slug: "space", role: "fe-w-hud" });
+await r.settleWorktreeRemovals();
 process.stdout.write(JSON.stringify({ wt, res }));`
   );
-  assert.equal(out.res.worktree.removed, true);
-  assert.equal(out.res.worktree.branchDeleted, false);
+  assert.equal(out.res.worktree.removing, true);
   assert.ok(!fs.existsSync(out.wt));
   assert.match(bareGit(repo, ["branch", "--list", "agent/fe-w-hud"]), /agent\/fe-w-hud/);
 });
@@ -2145,6 +2147,7 @@ for (const [slug, role] of [["space", "lead"], ["space", "engine"], ["space", ".
   res[slug + "|" + role] = await r.handlers.killSession({ tmuxSessionName: "studio__space__engine-w-x", removeWorktree: true, slug, role });
 }
 res.plain = await r.handlers.killSession({ tmuxSessionName: "studio__space__engine", slug: "space", role: "engine" });
+await r.settleWorktreeRemovals();
 process.stdout.write(JSON.stringify(res));`
   );
   for (const [k, v] of Object.entries(out)) {
@@ -2685,4 +2688,105 @@ test("productDirsAsync waits for git worktree list; productDirs never runs git i
   const body = fnBody(SRC(), "export function repoWorktrees");
   assert.ok(!/gitAsync|execFile/.test(body));
   assert.match(SRC(), /const products = o\.products \|\| \(await productDirsAsync\(config, o\.root \|\| WORKSPACES_ROOT\)\);/);
+});
+
+// ------------------------------------------------------------------ 0.4.12: Mac Studio stays online
+
+test("killSession answers at once while a slow worktree removal carries on in the background", { skip: spawnSync("git", ["--version"]).status !== 0 }, () => {
+  const { home, root } = workerHome();
+  const out = runWithHome(
+    home,
+    `await r.workspaceFor("space", "engine-w-slow", r.readConfig());
+let started = 0;
+let finished = 0;
+const slow = async () => { started++; await new Promise((res) => setTimeout(res, 3000)); finished++; return { removed: true }; };
+const t0 = performance.now();
+const res = await r.handlers.killSession({ tmuxSessionName: "studio__space__engine-w-slow", removeWorktree: true, slug: "space", role: "engine-w-slow" }, { removeWorktree: slow });
+const ms = performance.now() - t0;
+await new Promise((res) => setImmediate(res));
+const before = { started, finished };
+await r.settleWorktreeRemovals();
+process.stdout.write(JSON.stringify({ res, ms, before, after: { started, finished } }));`
+  );
+  assert.ok(out.ms < 1000, "killSession took " + out.ms + " ms");
+  console.log("killSession replied in " + out.ms.toFixed(1) + " ms with a 3 s removal pending");
+  assert.equal(out.res.killed, true);
+  assert.equal(out.res.worktree.removing, true);
+  assert.equal(out.res.worktree.target, path.join(root, "space", "engine-w-slow"));
+  assert.deepEqual(out.before, { started: 1, finished: 0 }, "the removal started but did not hold the reply");
+  assert.deepEqual(out.after, { started: 1, finished: 1 });
+});
+
+test("a background worktree removal holds the folder lock, so a respawn of the role waits for it", async () => {
+  const order = [];
+  const target = path.join(tmp("lock"), "space", "engine-w-x");
+  const job = runner.removeWorkerWorktreeInBackground("space", "engine-w-x", {}, {
+    root: path.dirname(path.dirname(target)),
+    remove: async () => {
+      await new Promise((res) => setTimeout(res, 50));
+      order.push("removed");
+    },
+  });
+  await runner.settleWorktreeRemovals();
+  await job;
+  assert.deepEqual(order, ["removed"]);
+  const failing = runner.removeWorkerWorktreeInBackground("space", "engine-w-y", {}, { remove: async () => { throw new Error("busy"); } });
+  await assert.doesNotReject(failing, "a failed background removal is logged, never thrown");
+});
+
+test("the ack watchdog stays off for a server that never acks, and fires 15 s after the last message once it does", () => {
+  let now = 0;
+  const w = runner.createAckWatchdog({ now: () => now });
+  assert.equal(runner.ACK_TIMEOUT_MS, 15000);
+  now = 120000;
+  assert.equal(w.expired(), false, "no ack ever seen: an older server is never timed out");
+  w.seen("rpc_req");
+  now += 60000;
+  assert.equal(w.expired(), false, "other messages alone do not arm it");
+  w.seen("heartbeat_ack");
+  assert.equal(w.armed, true);
+  now += 14000;
+  w.seen("pty_data");
+  now += 14000;
+  assert.equal(w.expired(), false, "any message from the server keeps the socket alive");
+  now += 1001;
+  assert.equal(w.expired(), true, "15 s of silence after acks began means the socket is dead");
+  const h = runner.createAckWatchdog({ now: () => now });
+  h.seen("hello_ack");
+  now += 15001;
+  assert.equal(h.expired(), true, "hello_ack arms it too");
+});
+
+test("the connection loop closes a dead socket on ack timeout, reconnects in 1 s and logs closes", () => {
+  const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
+  const body = src.slice(src.indexOf("const connect = () => {"), src.indexOf("startMetricsLoop().finally(connect)"));
+  assert.match(body, /watchdog\.seen\(m && typeof m === "object" \? m\.type : null\)/);
+  assert.match(body, /if \(watchdog\.expired\(\)\) \{\s*console\.log\("neo-runner: heartbeat ack timed out; reconnecting"\);\s*try \{\s*ws\.close\(\);\s*\} catch \{\}\s*reconnect\(1000\);/);
+  assert.match(body, /"neo-runner: connection closed \(code " \+ ev\.code \+ "\); reconnecting in " \+ backoff \+ "ms"/);
+  assert.match(body, /type: "heartbeat", metrics: cachedMetrics\(\)/);
+  assert.ok(!/metrics: metrics\(\)/.test(body), "no synchronous metrics() on the heartbeat path");
+});
+
+test("refreshMetrics fills the cache asynchronously and cachedMetrics never waits on it", async () => {
+  const vmStat = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages active: 100000.\nPages wired down: 50000.\nPages occupied by compressor: 10000.\n";
+  let release;
+  const gate = new Promise((res) => (release = res));
+  const refresh = runner.refreshMetrics({ vmStat: async () => { await gate; return vmStat; }, seats: () => ({ claude: { total: 2, available: 1 } }), tokens: () => undefined });
+  assert.equal(runner.refreshMetrics(), refresh, "one refresh at a time");
+  // While vm_stat is still out, timers fire and the cached snapshot answers at once.
+  let ticked = false;
+  await new Promise((res) => setTimeout(() => { ticked = true; res(); }, 20));
+  assert.ok(ticked);
+  const t0 = performance.now();
+  const early = runner.cachedMetrics();
+  assert.ok(performance.now() - t0 < 5, "cachedMetrics must not block");
+  assert.equal(typeof early.uptimeSec, "number");
+  release();
+  const snap = await refresh;
+  const expected = Math.min(100, Math.round(((160000 * 16384) / os.totalmem()) * 100));
+  assert.equal(snap.ramUsedPct, expected);
+  const cached = runner.cachedMetrics();
+  assert.equal(cached.ramUsedPct, expected);
+  assert.deepEqual(cached.seats, { claude: { total: 2, available: 1 } });
+  assert.equal(runner.METRICS_REFRESH_MS, 15000);
 });
