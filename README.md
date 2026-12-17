@@ -287,9 +287,10 @@ npm test            # node --test test/*.test.mjs
 ruby -c Formula/neo-runner.rb
 ```
 
-`bin/studio-team` and `bin/studio-whip` are copies of the daemon's CLIs in `studio-os-neo`
-(`packages/daemon/bin`), with one change: `daemonBase()`, which falls back to the paired URL. When the daemon's copies
-change, copy them again and keep that function.
+`bin/studio-team` and `bin/studio-whip` started as copies of the daemon's CLIs in `studio-os-neo`
+(`packages/daemon/bin`) and have since drifted both ways: this copy has its own `daemonBase()` (paired URL and token),
+review-card media upload and session-token routing, and the daemon's has commands this one lacks. Do not copy the
+files over each other; port the daemon's changes hunk by hunk, as 0.4.17 did for `deploy`.
 
 No npm dependencies: neo-runner uses only Node.js built-ins, plus `tmux` and, when present, `python3` for resizable
 terminals.
