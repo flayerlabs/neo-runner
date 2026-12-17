@@ -165,6 +165,22 @@ Before an agent starts, its folder (and the mapped repo it is a worktree of) is 
 `config.toml`), so a new worktree never waits on a trust prompt. Only that one key is added; a file that does not
 parse is left alone, and a `trust_level` you set yourself is kept.
 
+## Chief of Staff turns
+
+Neo's Chief of Staff can run a turn on this Mac (the `runCosTurn` request), on this Mac's seats instead of Neo's
+server. Neo sends the prompt, an optional system prompt, a model name, the product and a timeout; everything else is
+fixed here:
+
+- Claude runs read-only: `claude -p --output-format json --permission-mode plan --no-session-persistence --max-turns N
+  --tools Read,Grep,Glob --strict-mcp-config`, the prompt on stdin (never on a command line), in the product's mapped
+  folder (else `~/NeoWorkspaces/<slug>`, else `~/NeoWorkspaces`). Nothing is saved.
+- An open seat is picked the same way as for agents; on a usage limit the turn moves to the next open seat (up to 4).
+  API keys in the runner's environment are never passed on, so turns use subscription logins. Neo is told only a hashed
+  seat reference, never the seat's label.
+- agy is **off by default**: no agy flag keeps it read-only (headless, it can write files and run commands). To allow
+  agy turns anyway, add `"cosAgy": true` to `~/.neo-runner/config.json`.
+- At most 4 turns run at once; a turn is killed at its timeout (10 s to 5 min, default 3 min).
+
 ## Updates
 
 neo-runner never updates itself and never downloads code. A new version reaches your Mac only when you run:
