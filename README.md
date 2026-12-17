@@ -59,6 +59,15 @@ By default each product works in `~/NeoWorkspaces/<product-slug>/<role>`. If you
 gets its own git worktree of it on a branch named `agent/<role>`, so two agents never share a checkout. A mapped
 folder that is not a git repository is used as it is. The product slug is the product's name in its Neo link.
 
+An unmapped product whose remote Neo knows (an `https://` or `git@` URL only) is cloned once into
+`~/NeoWorkspaces/<product-slug>/_repo`, and every role and worker gets a git worktree of that clone, the same way. The
+clone never prompts for a password: give this Mac access first (`gh auth login`, or an ssh key for `git@` remotes). If
+it fails, the agent does not start, and the error says what to do. A role folder that already has work in it from
+before is kept as it is; a worker's never is.
+
+Under Homebrew, agent panes find `studio-team` and `studio-whip` through `$(brew --prefix)/opt/neo-runner/libexec/bin`,
+which follows `brew upgrade`, so a pane started on the previous version keeps working.
+
 `status` never prints the token. It only says whether it is present.
 
 ## Seats

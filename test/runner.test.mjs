@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.10");
+  assert.equal(runner.VERSION, "0.4.11");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.10");
+    assert.equal(r.out.trim(), "neo-runner 0.4.11");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.10/);
+  assert.match(r.out, /neo-runner 0\.4\.11/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -217,16 +217,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.10 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.11 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.10"/);
-  assert.match(text, /version "0\.4\.10"/);
+  assert.match(text, /tag: "v0\.4\.11"/);
+  assert.match(text, /version "0\.4\.11"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.10", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.11", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -705,7 +705,7 @@ test("every pane gets STUDIO_DAEMON_URL = config.base and the runner's bin, and 
   assert.match(body, /for \(const \[k, v\] of env\) \{\n\s+if \(TMUX_SCRIPT_VALUE_RE\.test\(v\)\) lines\.push\("set-environment/);
   assert.match(body, /for \(const \[k, v\] of loose\) await tmux\(\["set-environment"/);
   assert.ok(body.indexOf("set-environment") < body.indexOf("respawn-pane"), "the env is set before the pane starts");
-  assert.match(src, /env\.PATH = \[\.\.\.new Set\(\[RUNNER_BIN, /);
+  assert.match(src, /env\.PATH = \[\.\.\.new Set\(\[PANE_RUNNER_BIN, RUNNER_BIN, /);
 });
 
 test("a pane's login shell finds studio-team and studio-whip first on PATH, even when .zprofile rebuilds PATH", () => {
