@@ -128,7 +128,7 @@ test("seat capacity is two integers per provider (three with pctLeft), with no n
 
   const caps = runner.probeSeatCapacity({ home, roots: [root], env: { PATH: "" } });
   assert.deepEqual(Object.keys(caps).sort(), ["claude", "codex", "gemini"]);
-  assert.deepEqual(caps.claude, { open: 1, usable: 2, pctLeft: 0 });
+  assert.deepEqual(caps.claude, { open: 1, usable: 2, pctLeft: 50 });
   assert.deepEqual(caps.codex, { open: 0, usable: 1, pctLeft: 0 });
   assert.deepEqual(caps.gemini, { open: 0, usable: 0 });
   for (const v of Object.values(caps)) for (const [k, n] of Object.entries(v)) assert.ok(["open", "usable", "pctLeft"].includes(k) && Number.isInteger(n), k);
@@ -1150,7 +1150,8 @@ test("seat state.json: out of credits as Moongate writes it, switched off, and c
   const state = freshPicks();
   const picked = new Set([1, 2, 3, 4].map(() => runner.pickLocalSeat("claude", { home, state, now }).label));
   assert.deepEqual([...picked].sort(), ["ok", "past"]);
-  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 5, pctLeft: 0 });
+  // Three closed seats read 0; the two open seats with no reading count 100: (0 * 3 + 100 * 2) / 5 = 40.
+  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 5, pctLeft: 40 });
   const list = runner.listSeats({ home, now, env: { PATH: "" } }).find((g) => g.cli === "claude").seats;
   assert.equal(list.find((s) => s.label === "off").status, "switched off");
   assert.equal(list.find((s) => s.label === "outobj").status, "out of credits");
@@ -1176,9 +1177,9 @@ test("pctLeft: an expired window (resetsAt in the past) is ignored, a live one s
   write(path.join(own, "b", "token"), tokenFor("b"));
   // a: the week reset an hour ago (stale 0.95), the session is live at 0.2 -> 80.
   write(path.join(own, "a", "state.json"), JSON.stringify({ usage: { week: { used: 0.95, resetsAt: now - 3600000 }, session: { used: 0.2, resetsAt: new Date(now + 3600000).toISOString() } } }));
-  // b: only a stale reading: no reading at all.
+  // b: only a stale reading: no reading at all, so an open seat counted as 100. (80 + 100) / 2 = 90.
   write(path.join(own, "b", "state.json"), JSON.stringify({ usage: { week: { used: 0.9, resetsAt: now - 1 } } }));
-  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 2, pctLeft: 80 });
+  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 2, pctLeft: 90 });
   // Every window stale: no reading, pctLeft omitted.
   write(path.join(own, "a", "state.json"), JSON.stringify({ usage: { week: { used: 0.95, resetsAt: now - 3600000 } } }));
   assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 2 });
@@ -1195,7 +1196,7 @@ test("pctLeft: the tighter of session and week wins per seat", () => {
   assert.equal(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).codex.pctLeft, 55);
 });
 
-test("pctLeft: a cooling or out seat counts 0, a switched-off seat not at all", () => {
+test("pctLeft: a cooling or out seat counts 0, an open seat with no reading 100, a switched-off seat not at all", () => {
   const home = tmp("pct-cooling");
   const own = path.join(home, ".neo-runner", "seats", "claude");
   const now = Date.now();
@@ -1208,6 +1209,9 @@ test("pctLeft: a cooling or out seat counts 0, a switched-off seat not at all", 
   write(path.join(own, "off", "state.json"), JSON.stringify({ builds: false, usage: { week: { used: 0 } } }));
   // (80 + 0 + 0 + 0) / 4 = 20; "status" counts as open (seatCooling does not read status), but 0% left.
   assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 4, pctLeft: 20 });
+  // An open seat with no reading counts 100: (80 + 0 + 0 + 0 + 100) / 5 = 36.
+  write(path.join(own, "fresh", "token"), tokenFor("fresh"));
+  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 3, usable: 5, pctLeft: 36 });
 });
 
 test("pctLeft: omitted when no seat has a reading, and garbage readings are ignored", () => {
@@ -1402,7 +1406,7 @@ test("a duplicate Codex folder already on disk counts once, is listed as a dupli
 
   // Cooling written to either folder closes the account.
   write(path.join(own, "seat-1", "state.json"), JSON.stringify({ until: Date.now() + 3600000 }));
-  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).codex, { open: 1, usable: 2, pctLeft: 0 });
+  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).codex, { open: 1, usable: 2, pctLeft: 50 });
   for (let i = 0; i < 3; i++) assert.equal(runner.pickLocalSeat("codex", { home, state: freshPicks() }).label, "seat-2");
 });
 
