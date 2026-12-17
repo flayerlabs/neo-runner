@@ -132,6 +132,11 @@ moved here from a local Studio OS daemon, both CLIs use the `base` URL in `~/.ne
 Nothing else changes: they still need the token Neo gives each lead or whip session (`STUDIO_LEAD_TOKEN`,
 `STUDIO_WHIP_TOKEN`), and Neo checks it on every call.
 
+QA sends a worker's work back with `studio-team worker-clean <wrkId> --send-back --summary "<what to fix>"` (from
+0.4.15). The same worker fixes it on its own branch: Neo types QA's notes into its session, or removes its worktree and
+starts it again, and the runner checks out `agent/<role>` with every earlier commit. `studio-team workers --landing`
+shows how many finished runs landed and how many send-backs continued.
+
 ## Agent status and product files
 
 When the runner starts a Claude Code agent, it makes sure the agent's folder has Neo's three status hooks

@@ -74,6 +74,10 @@ Engine ephemeral workers (parallel short-lived builders, each on its own branch 
   studio-team worker-clean <wrkId> [--merged|--failed] [--summary "..."]
                                                      QA or the parent, with its session token: after the merge (or to give
                                                      up), kill it and remove its worktree; the branch stays
+  studio-team worker-clean <wrkId> --send-back --summary "<what to fix>"
+                                                     QA: send it back; the SAME worker fixes it on its own branch (so does
+                                                     --failed --summary "QA send-back: ..."). Never dispatch a fresh worker
+  studio-team workers --landing [--hours 24]         finished vs landed on the product's trunk, and duplicate dispatches
 
 Chief of Staff threads (a CoS handoff or question carries [THREAD: <id>]):
   studio-team thread-reply <id> "<concise answer>"   report back on the thread: CoS posts it in the founder's
@@ -206,6 +210,7 @@ function parseArgs(argv) {
     "take-number",
     // ephemeral workers
     "label",
+    "hours",
     "parent",
     // learnings
     "category",
@@ -231,7 +236,7 @@ function parseArgs(argv) {
         flags[name] = v;
       } else if (name === "help") {
         flags.help = true;
-      } else if (name === "remove-worktree" || name === "clean" || name === "merged" || name === "failed" || name === "stat" || name === "json" || name === "all" || name === "stdin") {
+      } else if (name === "remove-worktree" || name === "clean" || name === "merged" || name === "failed" || name === "stat" || name === "json" || name === "all" || name === "stdin" || name === "send-back" || name === "landing") {
         flags[name] = true;
       } else {
         die(`unknown flag --${name}\n\n${USAGE}`, EXIT.usage);
@@ -970,6 +975,21 @@ async function main() {
       break;
     }
     case "workers": {
+      if (flags.landing) {
+        const hours = typeof flags.hours === "string" && /^\d+$/.test(flags.hours) ? `?hours=${flags.hours}` : "";
+        const path = `/workers/landing${hours}`;
+        const d = process.env.STUDIO_LEAD_TOKEN ? await api("GET", path) : await sessionApi("GET", path);
+        out(d, (st) => {
+          const pct = st.rate === null ? "n/a" : `${Math.round(st.rate * 100)}%`;
+          console.log(`last ${st.windowHours}h onto ${st.trunk || "the repo's default branch"}: ${st.landed} of ${st.finished} finished runs landed (${pct})`);
+          console.log(`outcomes: ${Object.entries(st.outcomes || {}).map(([k, n]) => `${k} ${n}`).join(", ")}`);
+          console.log(`send-backs continued on the same branch: ${st.sendBacks}; waiting for a merge: ${st.waitingForMerge}${st.oldestWaitMinutes != null ? ` (oldest ${st.oldestWaitMinutes}m)` : ""}`);
+          for (const w of st.notLanded || []) console.log(`  not landed  ${w.workerId}  ${pad(w.outcome, 16)} ${pad(w.label, 24)} ${String(w.summary || "").slice(0, 80)}`);
+          if (!(st.duplicates || []).length) console.log("duplicate dispatches: none");
+          for (const dup of st.duplicates || []) console.log(`  duplicate   "${dup.taskKey}": ${dup.workerIds.join(", ")} (${dup.at})`);
+        });
+        break;
+      }
       const data = process.env.STUDIO_LEAD_TOKEN ? await api("GET", "/workers") : await sessionApi("GET", "/workers");
       out(data, (d) => {
         const rows = d.workers || [];
@@ -1003,11 +1023,20 @@ async function main() {
     case "worker-clean": {
       const id = (rest[0] || "").trim();
       if (!id) die(`worker-clean needs the worker id: studio-team worker-clean <wrkId> [--merged|--failed]`, EXIT.usage);
-      const body = { ...(flags.merged ? { merged: true } : flags.failed ? { failed: true } : { clean: true }), ...(typeof flags.summary === "string" ? { summary: flags.summary } : {}) };
+      const sendBack = Boolean(flags["send-back"]);
+      if (sendBack && typeof flags.summary !== "string") die(`--send-back needs --summary "<what to fix>"`, EXIT.usage);
+      const body = {
+        ...(sendBack ? { sendBack: true } : flags.merged ? { merged: true } : flags.failed ? { failed: true } : { clean: true }),
+        ...(typeof flags.summary === "string" ? { summary: flags.summary } : {}),
+      };
       const path = `/workers/${encodeURIComponent(id)}/complete`;
       const data = process.env.STUDIO_LEAD_TOKEN ? await api("POST", path, body) : await sessionApi("POST", path, body);
       out(data, (d) =>
-        console.log(`${id} ${d.worker.status}: session stopped, worktree removed, branch ${d.worker.branch} kept`)
+        console.log(
+          d.worker.status === "running" || d.worker.status === "queued"
+            ? `${id} sent back: the same worker continues on ${d.worker.branch} (${d.worker.status})`
+            : `${id} ${d.worker.status}: session stopped, worktree removed, branch ${d.worker.branch} kept`
+        )
       );
       break;
     }

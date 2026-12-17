@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.14");
+  assert.equal(runner.VERSION, "0.4.15");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.14");
+    assert.equal(r.out.trim(), "neo-runner 0.4.15");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.14/);
+  assert.match(r.out, /neo-runner 0\.4\.15/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -218,16 +218,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.14 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.15 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.14"/);
-  assert.match(text, /version "0\.4\.14"/);
+  assert.match(text, /tag: "v0\.4\.15"/);
+  assert.match(text, /version "0\.4\.15"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.14", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.15", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -2310,6 +2310,71 @@ test("studio-team worker-done: lead posts to /api/lead/.../complete, a worker al
   const notFound = runWorkerCli(["worker-done", "wrk_000000000000"], { status: 404, reply: { error: "no such worker" } });
   assert.equal(notFound.code, 6);
   assert.match(notFound.err, /no such worker/);
+});
+
+// 0.4.15: QA's send-back and the landing reading, as studio-os packages/daemon/bin/studio-team (5460e85) sends them.
+test("studio-team worker-clean --send-back: posts { sendBack, summary }; the same worker continues on its branch", () => {
+  const reply = { worker: { id: "wrk_0123456789ab", status: "running", branch: "agent/engine-w-dead-air" } };
+  const r = runWorkerCli(["worker-clean", "wrk_0123456789ab", "--send-back", "--summary", "the fade still clicks"], {
+    reply,
+    env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" },
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls.length, 1);
+  assert.equal(r.calls[0].url, "https://neo.example/api/session/workers/wrk_0123456789ab/complete");
+  assert.equal(r.calls[0].method, "POST");
+  assert.equal(r.calls[0].headers["x-studio-session-token"], "sess_TOKEN");
+  assert.deepEqual(r.calls[0].body, { sendBack: true, summary: "the fade still clicks" });
+  assert.equal(r.out.trim(), "wrk_0123456789ab sent back: the same worker continues on agent/engine-w-dead-air (running)");
+  // Queued (the session was gone or the cap full): respawned on its own branch.
+  const q = runWorkerCli(["worker-clean", "wrk_0123456789ab", "--send-back", "--summary=fix it"], { reply: { worker: { ...reply.worker, status: "queued" } } });
+  assert.equal(q.code, 0, q.err);
+  assert.equal(q.calls[0].url, "https://neo.example/api/lead/workers/wrk_0123456789ab/complete");
+  assert.deepEqual(q.calls[0].body, { sendBack: true, summary: "fix it" });
+  assert.equal(q.out.trim(), "wrk_0123456789ab sent back: the same worker continues on agent/engine-w-dead-air (queued)");
+  // --send-back wins over --failed; QA's older form (--failed "QA send-back: ...") is sent as typed, Neo reads it as a send-back.
+  const both = runWorkerCli(["worker-clean", "wrk_0123456789ab", "--failed", "--send-back", "--summary", "x"], { reply });
+  assert.deepEqual(both.calls[0].body, { sendBack: true, summary: "x" });
+  const old = runWorkerCli(["worker-clean", "wrk_0123456789ab", "--failed", "--summary", "QA send-back: x"], { reply });
+  assert.deepEqual(old.calls[0].body, { failed: true, summary: "QA send-back: x" });
+  assert.equal(old.out.trim(), "wrk_0123456789ab sent back: the same worker continues on agent/engine-w-dead-air (running)");
+  // No summary: refused before any call (QA's notes are what the worker fixes).
+  const bare = runWorkerCli(["worker-clean", "wrk_0123456789ab", "--send-back"], { reply });
+  assert.equal(bare.code, 2);
+  assert.equal(bare.calls.length, 0);
+  assert.match(bare.err, /--send-back needs --summary/);
+});
+
+test("studio-team workers --landing [--hours N]: GET /workers/landing and prints the reading, send-backs included", () => {
+  const reply = {
+    windowHours: 24,
+    trunk: "feat/neo-v1",
+    finished: 7,
+    landed: 6,
+    rate: 6 / 7,
+    outcomes: { landed: 6, sent_back: 1 },
+    sendBacks: 2,
+    waitingForMerge: 1,
+    oldestWaitMinutes: 12,
+    notLanded: [{ workerId: "wrk_0123456789ab", outcome: "sent_back", label: "Dead air fix", summary: "QA send-back: the fade clicks" }],
+    duplicates: [],
+  };
+  const r = runWorkerCli(["workers", "--landing"], { reply, env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" } });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls[0].url, "https://neo.example/api/session/workers/landing");
+  assert.equal(r.calls[0].method, "GET");
+  const lines = r.out.trim().split("\n");
+  assert.equal(lines[0], "last 24h onto feat/neo-v1: 6 of 7 finished runs landed (86%)");
+  assert.equal(lines[1], "outcomes: landed 6, sent_back 1");
+  assert.equal(lines[2], "send-backs continued on the same branch: 2; waiting for a merge: 1 (oldest 12m)");
+  assert.match(lines[3], /^ {2}not landed {2}wrk_0123456789ab {2}sent_back\s+Dead air fix\s+QA send-back: the fade clicks$/);
+  assert.equal(lines[4], "duplicate dispatches: none");
+  const h = runWorkerCli(["workers", "--landing", "--hours", "48"], { reply });
+  assert.equal(h.calls[0].url, "https://neo.example/api/lead/workers/landing?hours=48");
+  const junk = runWorkerCli(["workers", "--landing", "--hours", "1;rm"], { reply });
+  assert.equal(junk.calls[0].url, "https://neo.example/api/lead/workers/landing", "a non-number --hours is dropped");
+  const json = runWorkerCli(["workers", "--landing", "--json"], { reply });
+  assert.deepEqual(JSON.parse(json.out), reply);
 });
 
 test("studio-team worker-clean: posts { clean | merged | failed, summary? } to /api/lead or, with a session token, /api/session/workers/:id/complete", () => {
