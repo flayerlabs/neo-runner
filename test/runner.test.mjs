@@ -109,7 +109,7 @@ test("map and unmap round-trip through config.json", () => {
   assert.equal(cli(["unmap", "my-app"], home).code, 1);
 });
 
-test("seat capacity is two integers per provider, with no names, emails or tokens", () => {
+test("seat capacity is two integers per provider (three with pctLeft), with no names, emails or tokens", () => {
   const home = tmp("seats");
   const root = path.join(home, ".neo-runner", "seats");
   const email = "someone@example.com";
@@ -128,10 +128,10 @@ test("seat capacity is two integers per provider, with no names, emails or token
 
   const caps = runner.probeSeatCapacity({ home, roots: [root], env: { PATH: "" } });
   assert.deepEqual(Object.keys(caps).sort(), ["claude", "codex", "gemini"]);
-  assert.deepEqual(caps.claude, { open: 1, usable: 2 });
-  assert.deepEqual(caps.codex, { open: 0, usable: 1 });
+  assert.deepEqual(caps.claude, { open: 1, usable: 2, pctLeft: 0 });
+  assert.deepEqual(caps.codex, { open: 0, usable: 1, pctLeft: 0 });
   assert.deepEqual(caps.gemini, { open: 0, usable: 0 });
-  for (const v of Object.values(caps)) assert.deepEqual(Object.keys(v).sort(), ["open", "usable"]);
+  for (const v of Object.values(caps)) for (const [k, n] of Object.entries(v)) assert.ok(["open", "usable", "pctLeft"].includes(k) && Number.isInteger(n), k);
   const wire = JSON.stringify(caps);
   for (const leak of [email, seatToken, "seat-b", "keyed", home, "SECRET"]) assert.ok(!wire.includes(leak), "seat capacity leaked " + leak);
 });
@@ -1150,11 +1150,90 @@ test("seat state.json: out of credits as Moongate writes it, switched off, and c
   const state = freshPicks();
   const picked = new Set([1, 2, 3, 4].map(() => runner.pickLocalSeat("claude", { home, state, now }).label));
   assert.deepEqual([...picked].sort(), ["ok", "past"]);
-  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 5 });
+  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 5, pctLeft: 0 });
   const list = runner.listSeats({ home, now, env: { PATH: "" } }).find((g) => g.cli === "claude").seats;
   assert.equal(list.find((s) => s.label === "off").status, "switched off");
   assert.equal(list.find((s) => s.label === "outobj").status, "out of credits");
   assert.match(list.find((s) => s.label === "cooling").status, /^cooling until /);
+});
+
+test("pctLeft: live week readings average to the pool's rounded remaining capacity", () => {
+  const home = tmp("pct-week");
+  const own = path.join(home, ".neo-runner", "seats", "claude");
+  const now = Date.now();
+  write(path.join(own, "a", "token"), tokenFor("a"));
+  write(path.join(own, "b", "token"), tokenFor("b"));
+  write(path.join(own, "a", "state.json"), JSON.stringify({ usage: { week: { used: 0.62, resetsAt: now + 86400000 } } }));
+  write(path.join(own, "b", "state.json"), JSON.stringify({ usage: { week: { used: 0.06 } } }));
+  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 2, pctLeft: 66 });
+});
+
+test("pctLeft: an expired window (resetsAt in the past) is ignored, a live one still counts", () => {
+  const home = tmp("pct-expired");
+  const own = path.join(home, ".neo-runner", "seats", "claude");
+  const now = Date.now();
+  write(path.join(own, "a", "token"), tokenFor("a"));
+  write(path.join(own, "b", "token"), tokenFor("b"));
+  // a: the week reset an hour ago (stale 0.95), the session is live at 0.2 -> 80.
+  write(path.join(own, "a", "state.json"), JSON.stringify({ usage: { week: { used: 0.95, resetsAt: now - 3600000 }, session: { used: 0.2, resetsAt: new Date(now + 3600000).toISOString() } } }));
+  // b: only a stale reading: no reading at all.
+  write(path.join(own, "b", "state.json"), JSON.stringify({ usage: { week: { used: 0.9, resetsAt: now - 1 } } }));
+  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 2, pctLeft: 80 });
+  // Every window stale: no reading, pctLeft omitted.
+  write(path.join(own, "a", "state.json"), JSON.stringify({ usage: { week: { used: 0.95, resetsAt: now - 3600000 } } }));
+  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 2 });
+});
+
+test("pctLeft: the tighter of session and week wins per seat", () => {
+  const home = tmp("pct-tighter");
+  const own = path.join(home, ".neo-runner", "seats", "codex");
+  const now = Date.now();
+  write(path.join(own, "a", "auth.json"), JSON.stringify({ OPENAI_API_KEY: null, tokens: { account_id: "w", id_token: "x.eyJzdWIiOiJhIn0.y" } }));
+  write(path.join(own, "a", "state.json"), JSON.stringify({ usage: { session: { used: 0.7, resetsAt: now + 1000 }, week: { used: 0.3, resetsAt: now + 1000 } } }));
+  assert.equal(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).codex.pctLeft, 30);
+  write(path.join(own, "a", "state.json"), JSON.stringify({ usage: { session: { used: 0.1 }, week: { used: 0.45 } } }));
+  assert.equal(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).codex.pctLeft, 55);
+});
+
+test("pctLeft: a cooling or out seat counts 0, a switched-off seat not at all", () => {
+  const home = tmp("pct-cooling");
+  const own = path.join(home, ".neo-runner", "seats", "claude");
+  const now = Date.now();
+  for (const n of ["live", "cool", "out", "status", "off"]) write(path.join(own, n, "token"), tokenFor(n));
+  write(path.join(own, "live", "state.json"), JSON.stringify({ usage: { week: { used: 0.2 } } }));
+  // Cooling beats its own (pre-limit) usage reading.
+  write(path.join(own, "cool", "state.json"), JSON.stringify({ coolingUntil: now + 3600000, usage: { week: { used: 0.1 } } }));
+  write(path.join(own, "out", "state.json"), JSON.stringify({ out: { why: "credit", at: 1 } }));
+  write(path.join(own, "status", "state.json"), JSON.stringify({ status: "closed", usage: { week: { used: 0 } } }));
+  write(path.join(own, "off", "state.json"), JSON.stringify({ builds: false, usage: { week: { used: 0 } } }));
+  // (80 + 0 + 0 + 0) / 4 = 20; "status" counts as open (seatCooling does not read status), but 0% left.
+  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 2, usable: 4, pctLeft: 20 });
+});
+
+test("pctLeft: omitted when no seat has a reading, and garbage readings are ignored", () => {
+  const home = tmp("pct-none");
+  const own = path.join(home, ".neo-runner", "seats", "claude");
+  const now = Date.now();
+  for (const n of ["a", "b", "c"]) write(path.join(own, n, "token"), tokenFor(n));
+  write(path.join(own, "b", "state.json"), JSON.stringify({ usage: { week: { used: 1.5 }, session: { used: "0.2" } } }));
+  write(path.join(own, "c", "state.json"), JSON.stringify({ usage: { week: { used: -0.1 }, session: null } }));
+  const caps = runner.probeSeatCapacity({ home, now, env: { PATH: "" } });
+  assert.deepEqual(caps.claude, { open: 3, usable: 3 });
+  assert.ok(!("pctLeft" in caps.claude));
+  // Only the one integer leaves: nothing per seat, no labels.
+  assert.ok(!JSON.stringify(caps).match(/"[abc]"|state|usage/));
+});
+
+test("pctLeft: a seat in two folders takes its tightest live reading", () => {
+  const home = tmp("pct-fold");
+  const mg = path.join(home, ".moongate", "accounts", "claude");
+  const own = path.join(home, ".neo-runner", "seats", "claude");
+  const now = Date.now();
+  write(path.join(mg, "me", "token"), tokenFor("m"));
+  write(path.join(own, "copy", "token"), tokenFor("m"));
+  write(path.join(mg, "me", "state.json"), JSON.stringify({ usage: { week: { used: 0.1 } } }));
+  write(path.join(own, "copy", "state.json"), JSON.stringify({ usage: { session: { used: 0.4 } } }));
+  assert.deepEqual(runner.probeSeatCapacity({ home, now, env: { PATH: "" } }).claude, { open: 1, usable: 1, pctLeft: 60 });
 });
 
 test("pickLocalSeat rotates by the lastUsed in state.json and writes it back to ~/.neo-runner/seats only", () => {
@@ -1323,7 +1402,7 @@ test("a duplicate Codex folder already on disk counts once, is listed as a dupli
 
   // Cooling written to either folder closes the account.
   write(path.join(own, "seat-1", "state.json"), JSON.stringify({ until: Date.now() + 3600000 }));
-  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).codex, { open: 1, usable: 2 });
+  assert.deepEqual(runner.probeSeatCapacity({ home, env: { PATH: "" } }).codex, { open: 1, usable: 2, pctLeft: 0 });
   for (let i = 0; i < 3; i++) assert.equal(runner.pickLocalSeat("codex", { home, state: freshPicks() }).label, "seat-2");
 });
 
