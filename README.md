@@ -137,6 +137,11 @@ QA sends a worker's work back with `studio-team worker-clean <wrkId> --send-back
 starts it again, and the runner checks out `agent/<role>` with every earlier commit. `studio-team workers --landing`
 shows how many finished runs landed and how many send-backs continued.
 
+Any session can publish a built folder to Neo Cloud with `studio-team deploy --dir <build-dir> [--app <name>]` (from
+0.4.17), and list its product's live URLs with `studio-team deployments`. It uses the lead token when there is one,
+else the session's own. The CLI skips `.git`, `node_modules`, `.env*`, keys and symlinks, checks Neo's limits (2,000
+files, 25 MiB per file, 64 MiB in total), and sends the rest gzipped to Neo. No Cloudflare secret is on this Mac.
+
 ## Agent status and product files
 
 When the runner starts a Claude Code agent, it makes sure the agent's folder has Neo's three status hooks

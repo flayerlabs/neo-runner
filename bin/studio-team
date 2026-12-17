@@ -139,6 +139,18 @@ Cross-product relays (ask a sibling product's lead for something instead of aski
                                                      shipped / acknowledged (an FYI, no build work) / declined close it
   Every request and reply is also appended to .studio/cross-product-inbox.md.
 
+Neo Cloud hosting (static sites, SPAs, web apps and HTML5 games, instant HTTPS; any session on the product):
+  studio-team deploy --dir <build-dir> [--app <name>]
+                                                     upload a built folder (it needs an index.html) to
+                                                     https://<product>.<hosting domain>, or
+                                                     https://<product>-<name>.<hosting domain> with --app.
+                                                     Skips .git, node_modules, .env*, *.pem, *.key, id_rsa*.
+                                                     Limits: 2,000 files, 25 MiB per file, 64 MiB in total.
+                                                     Redeploying the same --app replaces it in place.
+  studio-team deployments                            this product's live Neo Cloud URLs
+  Use these instead of asking the founder for Vercel, Netlify, AWS or Cloudflare accounts. Static files
+  only: a stateful backend or a WordPress server still needs real hosting.
+
 Testnet treasury (testnets only; never mainnet):
   studio-team fund-testnet --to 0x... --amount 0.5 [--chain 763373] [--reason "why"]
                                                      send testnet ETH from the studio treasury. Only works
@@ -208,6 +220,9 @@ function parseArgs(argv) {
     "by",
     "take-group",
     "take-number",
+    // Neo Cloud hosting
+    "dir",
+    "app",
     // ephemeral workers
     "label",
     "hours",
@@ -1058,6 +1073,17 @@ async function main() {
       await learningCmd(rest, flags, out);
       break;
     }
+    case "deploy": {
+      if (rest.length > 0) die(`deploy takes flags only: studio-team deploy --dir <build-dir> [--app <name>].`, EXIT.usage);
+      const data = await deployCmd(flags);
+      out(data, printDeploy);
+      break;
+    }
+    case "deployments": {
+      const data = await cloudRequest("GET", "/cloud/deployments");
+      out(data, printDeployments);
+      break;
+    }
     case "fund-testnet":
     case "fund": {
       const body = {
@@ -1078,6 +1104,210 @@ async function main() {
     }
     default:
       die(`unknown command "${cmd}".\n\n${USAGE}`, EXIT.usage);
+  }
+}
+
+// --- Neo Cloud hosting -------------------------------------------------------------------------------------------
+// Same limits as the daemon (NEO_CLOUD_* in @studio/core); checked here first so a big upload fails before it is sent.
+const CLOUD_MAX_FILES = 2000;
+const CLOUD_MAX_FILE_BYTES = 25 * 1024 * 1024;
+const CLOUD_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+const CLOUD_MIME = {
+  html: "text/html; charset=utf-8",
+  htm: "text/html; charset=utf-8",
+  css: "text/css; charset=utf-8",
+  js: "text/javascript; charset=utf-8",
+  mjs: "text/javascript; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  svg: "image/svg+xml",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  ico: "image/x-icon",
+  woff: "font/woff",
+  woff2: "font/woff2",
+  wasm: "application/wasm",
+  mp3: "audio/mpeg",
+  ogg: "audio/ogg",
+  wav: "audio/wav",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  txt: "text/plain; charset=utf-8",
+  xml: "application/xml",
+  map: "application/json; charset=utf-8",
+  glb: "model/gltf-binary",
+  gltf: "model/gltf+json",
+};
+
+function builtin(name) {
+  const get = typeof process.getBuiltinModule === "function" ? process.getBuiltinModule : null;
+  if (!get) die("this command needs Node 22.3 or newer.", EXIT.error);
+  return get(name);
+}
+
+function mimeFor(file) {
+  const dot = file.lastIndexOf(".");
+  const ext = dot > file.lastIndexOf("/") ? file.slice(dot + 1).toLowerCase() : "";
+  return CLOUD_MIME[ext] || "application/octet-stream";
+}
+
+/** A file or folder name `deploy` never uploads: VCS, dependencies, OS litter, secrets and keys. */
+function cloudSkip(name, isDir) {
+  if (isDir) return name === ".git" || name === "node_modules";
+  const n = name.toLowerCase();
+  return (
+    n === ".git" ||
+    n === ".ds_store" ||
+    n === ".env" ||
+    n.startsWith(".env.") ||
+    n.endsWith(".pem") ||
+    n.endsWith(".key") ||
+    n.startsWith("id_rsa") ||
+    n === ".npmrc" ||
+    n === ".netrc"
+  );
+}
+
+function mib(n) {
+  return `${(n / (1024 * 1024)).toFixed(n < 1024 * 1024 ? 2 : 1)} MiB`;
+}
+
+/** Walk the build folder (symlinks are never followed), check the limits, and read every file as base64. */
+function collectCloudFiles(root) {
+  const fs = builtin("node:fs");
+  const nodePath = builtin("node:path");
+  const files = [];
+  const skipped = { secret: 0, link: 0 };
+  let total = 0;
+  const walk = (dir, rel) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const abs = nodePath.join(dir, ent.name);
+      const relPath = rel ? `${rel}/${ent.name}` : ent.name;
+      if (ent.isSymbolicLink()) {
+        skipped.link++;
+        continue;
+      }
+      if (ent.isDirectory()) {
+        if (!cloudSkip(ent.name, true)) walk(abs, relPath);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      if (cloudSkip(ent.name, false)) {
+        skipped.secret++;
+        continue;
+      }
+      const size = fs.statSync(abs).size;
+      if (size > CLOUD_MAX_FILE_BYTES) die(`${relPath} is ${mib(size)}; Neo Cloud takes files up to 25 MiB. Compress it or host it elsewhere.`, EXIT.usage);
+      total += size;
+      if (total > CLOUD_MAX_TOTAL_BYTES) die(`${root} is over 64 MiB in total; Neo Cloud takes up to 64 MiB per deploy. Trim large media first.`, EXIT.usage);
+      files.push({ abs, path: relPath, size });
+      if (files.length > CLOUD_MAX_FILES) die(`${root} has more than 2,000 files; Neo Cloud takes up to 2,000 per deploy. Deploy the build output only.`, EXIT.usage);
+    }
+  };
+  walk(root, "");
+  return { files, skipped, total };
+}
+
+/** The lead token when there is one, else this session's own token: both deploy to their own product only. */
+async function cloudRequest(method, path, body, opts) {
+  const lead = process.env.STUDIO_LEAD_TOKEN;
+  const ses = process.env.STUDIO_SESSION_TOKEN;
+  if (!lead && !ses) die("neither STUDIO_LEAD_TOKEN nor STUDIO_SESSION_TOKEN is set: run this inside a session Studio OS spawned.", EXIT.auth);
+  const auth = lead ? { "x-studio-lead-token": lead } : { "x-studio-session-token": ses };
+  const fullPath = `${lead ? "/api/lead" : "/api/session"}${path}`;
+  if (!opts || !opts.gzip) return request(method, fullPath, auth, body);
+  const zlib = builtin("node:zlib");
+  const base = daemonBase();
+  let res;
+  try {
+    res = await fetch(`${base}${fullPath}`, {
+      method,
+      headers: { ...auth, "content-type": "application/json", "content-encoding": "gzip" },
+      body: zlib.gzipSync(Buffer.from(JSON.stringify(body), "utf8")),
+    });
+  } catch (err) {
+    die(`cannot reach the Studio OS daemon at ${base} (${err.cause?.code || err.message}).`, EXIT.unreachable);
+  }
+  const text = await res.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { error: text };
+  }
+  if (!res.ok) {
+    const msg = (data && data.error) || `HTTP ${res.status}`;
+    const code = res.status === 401 || res.status === 403 ? EXIT.auth : res.status === 409 ? EXIT.conflict : res.status === 404 ? EXIT.notFound : res.status === 400 || res.status === 413 ? EXIT.usage : EXIT.error;
+    die(`${res.status === 409 ? "refused" : "error"} (${res.status}): ${msg}`, code);
+  }
+  return data;
+}
+
+async function deployCmd(flags) {
+  const fs = builtin("node:fs");
+  const nodePath = builtin("node:path");
+  const dirFlag = need(flags, "dir", "deploy");
+  const root = nodePath.resolve(dirFlag);
+  let st;
+  try {
+    st = fs.statSync(root);
+  } catch {
+    die(`--dir ${dirFlag} does not exist. Build first, then point --dir at the output folder (dist, build, out).`, EXIT.usage);
+  }
+  if (!st.isDirectory()) die(`--dir ${dirFlag} is not a folder.`, EXIT.usage);
+  const { files, skipped, total } = collectCloudFiles(root);
+  if (files.length === 0) die(`${dirFlag} has no files to deploy.`, EXIT.usage);
+  if (!files.some((f) => f.path === "index.html")) {
+    process.stderr.write(`studio-team: note: ${dirFlag} has no index.html at its root, so the site's home page will 404.\n`);
+  }
+  if (skipped.secret || skipped.link) {
+    const bits = [];
+    if (skipped.secret) bits.push(`${skipped.secret} secret or system file(s)`);
+    if (skipped.link) bits.push(`${skipped.link} symlink(s)`);
+    process.stderr.write(`studio-team: skipped ${bits.join(" and ")}.\n`);
+  }
+  let commitSha;
+  try {
+    const cp = builtin("node:child_process");
+    const sha = cp.execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: root, stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).toString().trim();
+    if (/^[0-9a-f]{4,40}$/i.test(sha)) commitSha = sha;
+  } catch {
+    commitSha = undefined;
+  }
+  const body = {
+    ...(flags.app ? { app: String(flags.app).trim() } : {}),
+    ...(commitSha ? { commitSha } : {}),
+    files: files.map((f) => ({ path: f.path, base64: fs.readFileSync(f.abs).toString("base64"), contentType: mimeFor(f.path) })),
+  };
+  process.stderr.write(`studio-team: uploading ${files.length} file(s), ${mib(total)}...\n`);
+  return cloudRequest("POST", "/cloud/deploy", body, { gzip: true });
+}
+
+function printDeploy(d) {
+  const x = d.deployment || {};
+  const lines = [`Live: ${x.url}`];
+  if (x.pagesUrl) lines.push(`Pages: ${x.pagesUrl}`);
+  lines.push(`app ${x.appSlug}  files ${x.fileCount}  size ${mib(x.sizeBytes || 0)}${x.commitSha ? `  commit ${x.commitSha}` : ""}`);
+  if (x.customDomainWarning) lines.push(`note: ${x.customDomainWarning}`);
+  else if (x.dnsReady === false) lines.push(`note: ${x.url} is still being set up; use the Pages address until it answers.`);
+  else lines.push("A new address can take a few minutes to get its HTTPS certificate the first time.");
+  console.log(lines.join("\n"));
+}
+
+function printDeployments(d) {
+  if (!d.active) {
+    console.log("Neo Cloud hosting is not enabled yet: the studio admin turns it on in Admin > Neo Cloud.");
+    return;
+  }
+  const list = d.deployments || [];
+  if (list.length === 0) {
+    console.log(`No Neo Cloud deployments yet. Publish one with: studio-team deploy --dir <build-dir> [--app <name>]  (hosting domain ${d.baseDomain})`);
+    return;
+  }
+  for (const x of list) {
+    console.log(`${pad(x.appSlug, 16)} ${x.url}  (${x.fileCount} files, ${mib(x.sizeBytes || 0)}, updated ${String(x.updatedAt).slice(0, 16)}${x.deployedBy ? ` by ${x.deployedBy}` : ""})`);
   }
 }
 
