@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.13");
+  assert.equal(runner.VERSION, "0.4.14");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.13");
+    assert.equal(r.out.trim(), "neo-runner 0.4.14");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.13/);
+  assert.match(r.out, /neo-runner 0\.4\.14/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -196,7 +196,8 @@ test("token usage sums numbers per product slug, and never carries prompts, text
 
 test("the hello payload carries the version, and no hostname or ComputerName lookup exists", () => {
   const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
-  assert.match(src, /type: "hello", metrics: cachedMetrics\(\), protocol: PROTOCOL, version: VERSION/);
+  assert.match(src, /type: "hello", metrics: snapshot\(\), protocol: PROTOCOL, version: VERSION/);
+  assert.match(src, /const snapshot = o\.metrics \|\| cachedMetrics;/);
   assert.ok(!/os\.hostname\(/.test(src), "os.hostname() must not be used");
   assert.ok(!/ComputerName|LocalHostName/.test(src), "scutil names must not be read");
 });
@@ -217,16 +218,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.13 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.14 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.13"/);
-  assert.match(text, /version "0\.4\.13"/);
+  assert.match(text, /tag: "v0\.4\.14"/);
+  assert.match(text, /version "0\.4\.14"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.13", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.14", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -955,7 +956,7 @@ test("syncProductFiles posts only changes with the runner token, and retries aft
 
 test("run() starts the file sync, and the heartbeat never waits on it", () => {
   const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
-  assert.match(src, /startMetricsLoop\(\)\.finally\(connect\);\n  startFileSync\(\);\n  startTmuxSocketGuard\(\);\n\}/);
+  assert.match(src, /startMetricsLoop\(\);\n  startConnection\(\{ url, token \}\);\n  startFileSync\(\);\n  startTmuxSocketGuard\(\);\n\}/);
   assert.equal(runner.SYNC_INTERVAL_MS, 15000);
   const body = src.slice(src.indexOf("function startFileSync"), src.indexOf("function arg(argv"));
   assert.match(body, /if \(syncRunning\) return;/);
@@ -2759,11 +2760,11 @@ test("the ack watchdog stays off for a server that never acks, and fires 15 s af
 
 test("the connection loop closes a dead socket on ack timeout, reconnects in 1 s and logs closes", () => {
   const src = fs.readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8");
-  const body = src.slice(src.indexOf("const connect = () => {"), src.indexOf("startMetricsLoop().finally(connect)"));
+  const body = src.slice(src.indexOf("const connect = () => {"), src.indexOf("\nfunction run()"));
   assert.match(body, /watchdog\.seen\(m && typeof m === "object" \? m\.type : null\)/);
   assert.match(body, /if \(watchdog\.expired\(\)\) \{\s*console\.log\("neo-runner: heartbeat ack timed out; reconnecting"\);\s*try \{\s*ws\.close\(\);\s*\} catch \{\}\s*reconnect\(1000\);/);
   assert.match(body, /"neo-runner: connection closed \(code " \+ ev\.code \+ "\); reconnecting in " \+ backoff \+ "ms"/);
-  assert.match(body, /type: "heartbeat", metrics: cachedMetrics\(\)/);
+  assert.match(body, /type: "heartbeat", metrics: snapshot\(\)/);
   assert.ok(!/metrics: metrics\(\)/.test(body), "no synchronous metrics() on the heartbeat path");
 });
 

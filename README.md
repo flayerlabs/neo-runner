@@ -232,6 +232,8 @@ Anything else is refused.
   which product they belong to. No prompt, reply, code, file path, email or credential is kept or sent. A Codex
   transcript from a folder that belongs to no Neo product is never read past its first line, and a Claude Code
   project folder that belongs to no Neo product is never opened.
+  The counting runs in its own background thread every 60 seconds, so it never delays the connection or a heartbeat;
+  the first count on a busy Mac can take a minute or two to reach Neo.
 
 The product files listed under "Agent status and product files" are sent, with their contents, when they change.
 Nothing else from your repos is read for Neo.
