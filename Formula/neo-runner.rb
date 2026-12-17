@@ -1,8 +1,8 @@
 class NeoRunner < Formula
   desc "Connect your Mac to Neo so your AI crew runs locally on your own hardware"
   homepage "https://github.com/flayerlabs/neo-runner"
-  url "https://github.com/flayerlabs/neo-runner.git", using: :git, tag: "v0.4.15"
-  version "0.4.15"
+  url "https://github.com/flayerlabs/neo-runner.git", using: :git, tag: "v0.4.16"
+  version "0.4.16"
   license "MIT"
 
   depends_on :macos
@@ -54,7 +54,7 @@ class NeoRunner < Formula
   end
 
   test do
-    assert_match "0.4.15", shell_output("#{bin}/neo-runner --version")
+    assert_match "0.4.16", shell_output("#{bin}/neo-runner --version")
     assert_predicate libexec/"bin/studio-team", :executable?
     assert_predicate libexec/"bin/studio-whip", :executable?
     refute_predicate bin/"studio-team", :exist?

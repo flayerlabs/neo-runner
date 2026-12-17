@@ -197,6 +197,23 @@ fixed here:
   agy turns anyway, add `"cosAgy": true` to `~/.neo-runner/config.json`.
 - At most 4 turns run at once; a turn is killed at its timeout (10 s to 5 min, default 3 min).
 
+## Vault secrets
+
+Neo can write a product's Vault secrets to this Mac (the `syncVaultFiles` request) as
+`~/.config/<product>/<name>.env`, the same file and format Studio OS's Vault writes, and remove one again
+(`removeVaultFile`). The runner says it can in its hello (`capabilities.vaultSync`). Every request is checked here:
+
+- product slugs `a-z 0-9 -`, file names `name.env` (no leading dot, no `..`, no slash), key names `UPPER_SNAKE_CASE`,
+  one-line values; at most 64 keys and 128 KiB per file, 50 files per request. The whole request is checked before
+  the first file is written.
+- no symlink at the product folder or the file; the folder must resolve to exactly `~/.config/<product>`.
+- an existing file is replaced or removed only if the Vault wrote it (its first line is the Vault's header), so a
+  product named like another app's `~/.config` folder never touches that app's files.
+- the folder is set to 0700, the file written 0600 to a temp file, synced to disk and renamed into place.
+- no value is ever logged or sent back to Neo: the answer is the product, the file name and a key count.
+
+To turn it off, add `"vaultSync": false` to `~/.neo-runner/config.json` and restart; Neo is told in the next hello.
+
 ## Updates
 
 neo-runner never updates itself and never downloads code. A new version reaches your Mac only when you run:
@@ -213,8 +230,9 @@ HTTPS request to the same URL when a product file above changed (checked every 1
 same URL for the founder's uploads (listed every 15 seconds, downloaded only when one changed).
 neo-runner opens no listening port, so nothing on the internet or your network can connect to it.
 
-**What Neo can ask it to do.** Start, prompt, read, attach to and stop agent sessions in tmux, and nothing else.
-Every request is checked on your Mac before it runs:
+**What Neo can ask it to do.** Start, prompt, read, attach to and stop agent sessions in tmux, run a read-only Chief
+of Staff turn, and write or remove Vault `.env` files under `~/.config` (see "Vault secrets"; off with
+`"vaultSync": false`), and nothing else. Every request is checked on your Mac before it runs:
 
 - only tmux sessions named `studio__<product>__<role>`;
 - only the Claude Code, Codex or Gemini CLIs, or a plain zsh, found on this Mac, never a program path Neo sends;
