@@ -65,14 +65,15 @@ Founder review cards (things the founder must see, play or sign off):
   transitions or game feel needs a clip or --url; terminal run commands for the founder are refused.
 
 Engine ephemeral workers (parallel short-lived builders, each on its own branch and worktree; 8 run at once, the rest queue):
-  studio-team workers                                list them (wrk_ id, label, status, branch)
+  studio-team workers                                list them (wrk_ id, label, status, branch); QA or the parent
+                                                     (e.g. engine) with its session token, or lead
   studio-team worker-spawn --label "<2-4 words>" [--parent engine] [--model <profile>] --prompt "<scoped brief>"
                                                      start one (lead only); --prompt - reads the brief from stdin
   studio-team worker-done <wrkId> --summary "<one plain sentence>"
-                                                     the worker itself: done, tests pass, hand to QA (QA and Lead are told)
+                                                     the worker itself: done, tests pass, hand to QA (QA and the parent are told)
   studio-team worker-clean <wrkId> [--merged|--failed] [--summary "..."]
-                                                     lead: after the merge (or to give up), kill it and remove its worktree;
-                                                     the branch stays
+                                                     QA or the parent, with its session token: after the merge (or to give
+                                                     up), kill it and remove its worktree; the branch stays
 
 Chief of Staff threads (a CoS handoff or question carries [THREAD: <id>]):
   studio-team thread-reply <id> "<concise answer>"   report back on the thread: CoS posts it in the founder's
@@ -274,7 +275,8 @@ async function api(method, path, body) {
   return request(method, `/api/lead${path}`, { "x-studio-lead-token": token }, body);
 }
 
-/** A builder's own session API (STUDIO_SESSION_TOKEN): thread-reply, worker-done, and review from a non-lead builder. */
+/** A builder's own session API (STUDIO_SESSION_TOKEN): thread-reply, review from a non-lead builder,
+ * and workers / worker-done / worker-clean from QA, a parent (engine) or the worker itself. */
 async function sessionApi(method, path, body) {
   const token = process.env.STUDIO_SESSION_TOKEN;
   if (!token) {
@@ -968,7 +970,8 @@ async function main() {
       break;
     }
     case "workers": {
-      out(await api("GET", "/workers"), (d) => {
+      const data = process.env.STUDIO_LEAD_TOKEN ? await api("GET", "/workers") : await sessionApi("GET", "/workers");
+      out(data, (d) => {
         const rows = d.workers || [];
         if (!rows.length) return console.log(`no ephemeral workers (cap ${d.cap})`);
         console.log(`${d.activeCount}/${d.cap} running`);
@@ -994,14 +997,16 @@ async function main() {
       const body = typeof flags.summary === "string" ? { summary: flags.summary } : {};
       const path = `/workers/${encodeURIComponent(id)}/complete`;
       const data = process.env.STUDIO_LEAD_TOKEN ? await api("POST", path, body) : await sessionApi("POST", path, body);
-      out(data, (d) => console.log(`${id} handed to QA on ${d.worker.branch}: QA and Lead verify and merge it`));
+      out(data, (d) => console.log(`${id} handed to QA on ${d.worker.branch}: QA or the parent verifies and merges it`));
       break;
     }
     case "worker-clean": {
       const id = (rest[0] || "").trim();
       if (!id) die(`worker-clean needs the worker id: studio-team worker-clean <wrkId> [--merged|--failed]`, EXIT.usage);
       const body = { ...(flags.merged ? { merged: true } : flags.failed ? { failed: true } : { clean: true }), ...(typeof flags.summary === "string" ? { summary: flags.summary } : {}) };
-      out(await api("POST", `/workers/${encodeURIComponent(id)}/complete`, body), (d) =>
+      const path = `/workers/${encodeURIComponent(id)}/complete`;
+      const data = process.env.STUDIO_LEAD_TOKEN ? await api("POST", path, body) : await sessionApi("POST", path, body);
+      out(data, (d) =>
         console.log(`${id} ${d.worker.status}: session stopped, worktree removed, branch ${d.worker.branch} kept`)
       );
       break;

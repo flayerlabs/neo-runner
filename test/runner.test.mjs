@@ -29,12 +29,12 @@ function cli(args, home) {
 
 test("--version and -v print the version, which matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  assert.equal(runner.VERSION, "0.4.9");
+  assert.equal(runner.VERSION, "0.4.10");
   assert.equal(pkg.version, runner.VERSION);
   for (const flag of ["--version", "-v"]) {
     const r = cli([flag]);
     assert.equal(r.code, 0);
-    assert.equal(r.out.trim(), "neo-runner 0.4.9");
+    assert.equal(r.out.trim(), "neo-runner 0.4.10");
   }
 });
 
@@ -63,7 +63,7 @@ test("status shows the pairing and mapped folders but never the token", () => {
   );
   const r = cli(["status"], home);
   assert.equal(r.code, 0);
-  assert.match(r.out, /neo-runner 0\.4\.9/);
+  assert.match(r.out, /neo-runner 0\.4\.10/);
   assert.match(r.out, /https:\/\/neo\.example\.com/);
   assert.match(r.out, /run_123/);
   assert.match(r.out, /token:\s+present/);
@@ -217,16 +217,16 @@ test("the refusal checks still hold", () => {
   assert.throws(() => runner.cliFor({ id: "evil", cmd: "/bin/rm" }), runner.Refused);
 });
 
-test("Formula/neo-runner.rb passes ruby -c and pins v0.4.9 with no auto-update hooks", () => {
+test("Formula/neo-runner.rb passes ruby -c and pins v0.4.10 with no auto-update hooks", () => {
   const rb = path.join(ROOT, "Formula", "neo-runner.rb");
   assert.match(execFileSync("ruby", ["-c", rb], { encoding: "utf8" }), /Syntax OK/);
   const text = fs.readFileSync(rb, "utf8");
-  assert.match(text, /tag: "v0\.4\.9"/);
-  assert.match(text, /version "0\.4\.9"/);
+  assert.match(text, /tag: "v0\.4\.10"/);
+  assert.match(text, /version "0\.4\.10"/);
   assert.match(text, /depends_on "node"/);
   assert.match(text, /depends_on "tmux"/);
   assert.match(text, /run \[.*opt_bin\/"neo-runner", "run"\]/);
-  assert.match(text, /assert_match "0\.4\.9", shell_output\("#\{bin\}\/neo-runner --version"\)/);
+  assert.match(text, /assert_match "0\.4\.10", shell_output\("#\{bin\}\/neo-runner --version"\)/);
 });
 
 test("README and docs have no em or en dashes", () => {
@@ -2209,7 +2209,7 @@ globalThis.fetch = async (url, init = {}) => {
 
 // Mirrors studio-os-neo packages/daemon/src/workerRoutes.ts: the lead door is /api/lead/workers[...] with
 // x-studio-lead-token; a worker finishing itself is /api/session/workers/:id/complete with x-studio-session-token.
-test("studio-team workers: GET /api/lead/workers with the lead token, prints running/cap and each row", () => {
+test("studio-team workers: GET /api/lead/workers with the lead token or /api/session/workers with a session token, prints running/cap and each row", () => {
   const reply = {
     workers: [
       { id: "wrk_0123456789ab", label: "Dead air fix", status: "running", branch: "agent/engine-w-dead-air", progressSummary: "wiring the fade" },
@@ -2232,10 +2232,19 @@ test("studio-team workers: GET /api/lead/workers with the lead token, prints run
   assert.equal(empty.out.trim(), "no ephemeral workers (cap 3)");
   const json = runWorkerCli(["workers", "--json"], { reply });
   assert.deepEqual(JSON.parse(json.out), reply);
-  // Lead only: a session token alone is refused before any call.
-  const s = runWorkerCli(["workers"], { env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" } });
-  assert.equal(s.code, 3);
-  assert.equal(s.calls.length, 0);
+  // 0.4.10: no persistent lead; QA or the parent (engine) lists with its session token.
+  const s = runWorkerCli(["workers"], { reply, env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" } });
+  assert.equal(s.code, 0, s.err);
+  assert.equal(s.calls.length, 1);
+  assert.equal(s.calls[0].url, "https://neo.example/api/session/workers");
+  assert.equal(s.calls[0].method, "GET");
+  assert.equal(s.calls[0].headers["x-studio-session-token"], "sess_TOKEN");
+  assert.ok(!("x-studio-lead-token" in s.calls[0].headers));
+  assert.equal(s.out.trim().split("\n")[0], "1/3 running");
+  // Neither token: refused before any call.
+  const none = runWorkerCli(["workers"], { env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "" } });
+  assert.equal(none.code, 3);
+  assert.equal(none.calls.length, 0);
 });
 
 test("studio-team worker-spawn: POST /api/lead/workers { label, brief, parentRole?, modelProfile? }, --prompt or --prompt -", () => {
@@ -2272,7 +2281,7 @@ test("studio-team worker-done: lead posts to /api/lead/.../complete, a worker al
   assert.equal(lead.calls[0].method, "POST");
   assert.equal(lead.calls[0].headers["x-studio-lead-token"], "lead_TOKEN");
   assert.deepEqual(lead.calls[0].body, { summary: "dead air gone" });
-  assert.equal(lead.out.trim(), "wrk_0123456789ab handed to QA on agent/engine-w-dead-air: QA and Lead verify and merge it");
+  assert.equal(lead.out.trim(), "wrk_0123456789ab handed to QA on agent/engine-w-dead-air: QA or the parent verifies and merges it");
   const worker = runWorkerCli(["worker-done", "wrk_0123456789ab", "--summary", "dead air gone"], { reply, env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" } });
   assert.equal(worker.code, 0, worker.err);
   assert.equal(worker.calls[0].url, "https://neo.example/api/session/workers/wrk_0123456789ab/complete");
@@ -2299,7 +2308,7 @@ test("studio-team worker-done: lead posts to /api/lead/.../complete, a worker al
   assert.match(notFound.err, /no such worker/);
 });
 
-test("studio-team worker-clean: lead posts { clean | merged | failed, summary? } to /api/lead/workers/:id/complete", () => {
+test("studio-team worker-clean: posts { clean | merged | failed, summary? } to /api/lead or, with a session token, /api/session/workers/:id/complete", () => {
   const cases = [
     [[], { clean: true }, "cleaned"],
     [["--merged", "--summary", "landed on main"], { merged: true, summary: "landed on main" }, "merged"],
@@ -2317,10 +2326,29 @@ test("studio-team worker-clean: lead posts { clean | merged | failed, summary? }
   const missing = runWorkerCli(["worker-clean"]);
   assert.equal(missing.code, 2);
   assert.equal(missing.calls.length, 0);
-  // Lead only: a worker can never clean itself or a sibling.
-  const s = runWorkerCli(["worker-clean", "wrk_0123456789ab"], { env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" } });
-  assert.equal(s.code, 3);
-  assert.equal(s.calls.length, 0);
+  // 0.4.10: QA or the parent (engine) cleans with its session token; Neo decides who may (a worker cannot).
+  const s = runWorkerCli(["worker-clean", "wrk_0123456789ab", "--merged"], {
+    reply: { worker: { id: "wrk_0123456789ab", status: "merged", branch: "agent/engine-w-dead-air" } },
+    env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" },
+  });
+  assert.equal(s.code, 0, s.err);
+  assert.equal(s.calls.length, 1);
+  assert.equal(s.calls[0].url, "https://neo.example/api/session/workers/wrk_0123456789ab/complete");
+  assert.equal(s.calls[0].method, "POST");
+  assert.equal(s.calls[0].headers["x-studio-session-token"], "sess_TOKEN");
+  assert.ok(!("x-studio-lead-token" in s.calls[0].headers));
+  assert.deepEqual(s.calls[0].body, { merged: true });
+  assert.equal(s.out.trim(), "wrk_0123456789ab merged: session stopped, worktree removed, branch agent/engine-w-dead-air kept");
+  const refused = runWorkerCli(["worker-clean", "wrk_0123456789ab"], {
+    status: 403,
+    reply: { error: "Only QA or the worker's parent can clean a worker." },
+    env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "sess_TOKEN" },
+  });
+  assert.equal(refused.code, 3);
+  assert.match(refused.err, /Only QA or the worker's parent/);
+  const none = runWorkerCli(["worker-clean", "wrk_0123456789ab"], { env: { STUDIO_LEAD_TOKEN: "", STUDIO_SESSION_TOKEN: "" } });
+  assert.equal(none.code, 3);
+  assert.equal(none.calls.length, 0);
 });
 
 // ------------------------------------------------------------------ 0.4.6: whole-task Regenerate takes (studio-os-neo 3c03d4f)
